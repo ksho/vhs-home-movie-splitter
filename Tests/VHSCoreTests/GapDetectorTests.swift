@@ -1,0 +1,280 @@
+import XCTest
+@testable import VHSCore
+
+final class GapDetectorTests: XCTestCase {
+
+    // MARK: - Synthetic tape building
+
+    /// Values chosen to sit clearly either side of the default thresholds, so
+    /// these tests exercise the segmentation logic rather than the constants.
+    private enum Look {
+        static let content = (mean: 0.40, stdDev: 0.15, delta: 0.05)
+        static let black = (mean: 0.03, stdDev: 0.01, delta: 0.005)
+        static let snow = (mean: 0.50, stdDev: 0.35, delta: 0.40)
+    }
+
+    private struct Run {
+        var look: (mean: Double, stdDev: Double, delta: Double)
+        var seconds: Double
+    }
+
+    private func tape(_ runs: [Run], sampleRate: Double = 2.0) -> (samples: [FrameSample], duration: Double) {
+        let interval = 1.0 / sampleRate
+        var samples: [FrameSample] = []
+        var time = 0.0
+        for run in runs {
+            let count = Int((run.seconds / interval).rounded())
+            for _ in 0..<count {
+                samples.append(
+                    FrameSample(
+                        time: time,
+                        meanLuma: run.look.mean,
+                        stdDevLuma: run.look.stdDev,
+                        temporalDelta: run.look.delta
+                    )
+                )
+                time += interval
+            }
+        }
+        return (samples, time)
+    }
+
+    // MARK: - Classification
+
+    func testClassification() {
+        let settings = DetectionSettings.default
+        XCTAssertEqual(
+            GapDetector.classify(
+                FrameSample(time: 0, meanLuma: 0.03, stdDevLuma: 0.01, temporalDelta: 0.005),
+                settings: settings
+            ),
+            .black
+        )
+        XCTAssertEqual(
+            GapDetector.classify(
+                FrameSample(time: 0, meanLuma: 0.5, stdDevLuma: 0.35, temporalDelta: 0.40),
+                settings: settings
+            ),
+            .noise
+        )
+        XCTAssertEqual(
+            GapDetector.classify(
+                FrameSample(time: 0, meanLuma: 0.4, stdDevLuma: 0.15, temporalDelta: 0.05),
+                settings: settings
+            ),
+            .content
+        )
+    }
+
+    func testDarkButDetailedSceneIsNotABlackGap() {
+        // A night shot is dark without being flat. Treating it as a gap would
+        // cut a recording in half.
+        let sample = FrameSample(time: 0, meanLuma: 0.08, stdDevLuma: 0.12, temporalDelta: 0.04)
+        XCTAssertEqual(GapDetector.classify(sample, settings: .default), .content)
+    }
+
+    func testBusyPictureIsNotSnow() {
+        // High spatial detail alone is a textured picture, not analog snow.
+        // Snow has to be changing completely frame to frame as well.
+        let sample = FrameSample(time: 0, meanLuma: 0.45, stdDevLuma: 0.30, temporalDelta: 0.03)
+        XCTAssertEqual(GapDetector.classify(sample, settings: .default), .content)
+    }
+
+    func testFastMotionIsNotSnow() {
+        let sample = FrameSample(time: 0, meanLuma: 0.45, stdDevLuma: 0.12, temporalDelta: 0.35)
+        XCTAssertEqual(GapDetector.classify(sample, settings: .default), .content)
+    }
+
+    // MARK: - Gaps
+
+    func testFindsBlackGap() {
+        let (samples, _) = tape([
+            Run(look: Look.content, seconds: 60),
+            Run(look: Look.black, seconds: 3),
+            Run(look: Look.content, seconds: 60),
+        ])
+        let gaps = GapDetector.findGaps(in: samples, settings: .default)
+        XCTAssertEqual(gaps.count, 1)
+        XCTAssertEqual(gaps.first?.kind, .black)
+        XCTAssertEqual(gaps.first?.start ?? 0, 60.0, accuracy: 0.6)
+        XCTAssertEqual(gaps.first?.duration ?? 0, 3.0, accuracy: 0.6)
+    }
+
+    func testFindsSnowGap() {
+        let (samples, _) = tape([
+            Run(look: Look.content, seconds: 40),
+            Run(look: Look.snow, seconds: 5),
+            Run(look: Look.content, seconds: 40),
+        ])
+        let gaps = GapDetector.findGaps(in: samples, settings: .default)
+        XCTAssertEqual(gaps.count, 1)
+        XCTAssertEqual(gaps.first?.kind, .noise)
+    }
+
+    func testBriefDipIsNotAGap() {
+        // A one-second fade or dropout is not a recording boundary.
+        let (samples, _) = tape([
+            Run(look: Look.content, seconds: 60),
+            Run(look: Look.black, seconds: 1),
+            Run(look: Look.content, seconds: 60),
+        ])
+        XCTAssertTrue(GapDetector.findGaps(in: samples, settings: .default).isEmpty)
+    }
+
+    func testEmptyAndSingleSampleInputs() {
+        XCTAssertTrue(GapDetector.findGaps(in: [], settings: .default).isEmpty)
+        let single = [FrameSample(time: 0, meanLuma: 0.0, stdDevLuma: 0.0, temporalDelta: 0.0)]
+        XCTAssertTrue(GapDetector.findGaps(in: single, settings: .default).isEmpty)
+    }
+
+    // MARK: - Segments
+
+    func testSplitsIntoTwoSegments() {
+        let (samples, duration) = tape([
+            Run(look: Look.content, seconds: 60),
+            Run(look: Look.black, seconds: 3),
+            Run(look: Look.content, seconds: 60),
+        ])
+        let segments = GapDetector.segments(from: samples, duration: duration, settings: .default)
+
+        XCTAssertEqual(segments.count, 2)
+        XCTAssertEqual(segments[0].startReason, .startOfTape)
+        XCTAssertEqual(segments[0].endReason, .blackGap)
+        XCTAssertEqual(segments[1].startReason, .blackGap)
+        XCTAssertEqual(segments[1].endReason, .endOfTape)
+        XCTAssertEqual(segments[0].duration, 60, accuracy: 1.0)
+        XCTAssertEqual(segments[1].duration, 60, accuracy: 1.0)
+    }
+
+    func testGapContentIsExcludedFromBothSegments() {
+        let (samples, duration) = tape([
+            Run(look: Look.content, seconds: 60),
+            Run(look: Look.black, seconds: 4),
+            Run(look: Look.content, seconds: 60),
+        ])
+        let segments = GapDetector.segments(from: samples, duration: duration, settings: .default)
+        XCTAssertEqual(segments.count, 2)
+        // Nothing from inside the gap should survive into either output.
+        XCTAssertLessThanOrEqual(segments[0].end, 60.0)
+        XCTAssertGreaterThanOrEqual(segments[1].start, 64.0)
+    }
+
+    func testShortSegmentsAreDropped() {
+        // Ten seconds of junk between recordings is not a recording.
+        let (samples, duration) = tape([
+            Run(look: Look.content, seconds: 10),
+            Run(look: Look.black, seconds: 3),
+            Run(look: Look.content, seconds: 60),
+        ])
+        let segments = GapDetector.segments(from: samples, duration: duration, settings: .default)
+        XCTAssertEqual(segments.count, 1)
+        XCTAssertEqual(segments[0].duration, 60, accuracy: 1.0)
+    }
+
+    func testTapeWithNoGapsIsOneSegment() {
+        let (samples, duration) = tape([Run(look: Look.content, seconds: 300)])
+        let segments = GapDetector.segments(from: samples, duration: duration, settings: .default)
+        XCTAssertEqual(segments.count, 1)
+        XCTAssertEqual(segments[0].startReason, .startOfTape)
+        XCTAssertEqual(segments[0].endReason, .endOfTape)
+    }
+
+    func testMultipleGapsProduceMultipleSegments() {
+        let (samples, duration) = tape([
+            Run(look: Look.content, seconds: 45),
+            Run(look: Look.black, seconds: 3),
+            Run(look: Look.content, seconds: 45),
+            Run(look: Look.snow, seconds: 4),
+            Run(look: Look.content, seconds: 45),
+        ])
+        let segments = GapDetector.segments(from: samples, duration: duration, settings: .default)
+        XCTAssertEqual(segments.count, 3)
+        XCTAssertEqual(segments[1].endReason, .noiseGap)
+        XCTAssertEqual(segments[2].startReason, .noiseGap)
+    }
+
+    func testLeadingAndTrailingBlackAreTrimmed() {
+        let (samples, duration) = tape([
+            Run(look: Look.black, seconds: 5),
+            Run(look: Look.content, seconds: 60),
+            Run(look: Look.black, seconds: 5),
+        ])
+        let segments = GapDetector.segments(from: samples, duration: duration, settings: .default)
+        XCTAssertEqual(segments.count, 1)
+        XCTAssertGreaterThanOrEqual(segments[0].start, 4.0)
+        XCTAssertLessThanOrEqual(segments[0].end, 66.0)
+    }
+
+    // MARK: - Clock-driven boundaries
+
+    func testClockJumpSplitsContinuousFootage() {
+        // Two recordings made back to back. The picture runs straight through,
+        // so only the burned-in clock reveals the boundary.
+        let (samples, duration) = tape([Run(look: Look.content, seconds: 200)])
+
+        let withoutClock = GapDetector.segments(from: samples, duration: duration, settings: .default)
+        XCTAssertEqual(withoutClock.count, 1)
+
+        let withClock = GapDetector.segments(
+            from: samples,
+            duration: duration,
+            clockBoundaries: [100],
+            settings: .default
+        )
+        XCTAssertEqual(withClock.count, 2)
+        XCTAssertEqual(withClock[0].endReason, .clockJump)
+        XCTAssertEqual(withClock[1].startReason, .clockJump)
+    }
+
+    func testClockJumpInsideAnExistingGapIsNotDoubleCounted() {
+        // The clock changing across a black gap is the same event the gap
+        // already describes, not a second boundary.
+        let (samples, duration) = tape([
+            Run(look: Look.content, seconds: 60),
+            Run(look: Look.black, seconds: 4),
+            Run(look: Look.content, seconds: 60),
+        ])
+        let segments = GapDetector.segments(
+            from: samples,
+            duration: duration,
+            clockBoundaries: [62],
+            settings: .default
+        )
+        XCTAssertEqual(segments.count, 2)
+    }
+
+    func testClockBoundariesOutsideTheTapeAreIgnored() {
+        let (samples, duration) = tape([Run(look: Look.content, seconds: 100)])
+        let segments = GapDetector.segments(
+            from: samples,
+            duration: duration,
+            clockBoundaries: [-5, 0, duration + 10],
+            settings: .default
+        )
+        XCTAssertEqual(segments.count, 1)
+    }
+
+    // MARK: - Settings
+
+    func testLoweringMinimumGapFindsMoreBoundaries() {
+        let (samples, duration) = tape([
+            Run(look: Look.content, seconds: 60),
+            Run(look: Look.black, seconds: 1),
+            Run(look: Look.content, seconds: 60),
+        ])
+
+        var settings = DetectionSettings.default
+        XCTAssertEqual(GapDetector.segments(from: samples, duration: duration, settings: settings).count, 1)
+
+        settings.minGapDuration = 0.75
+        XCTAssertEqual(GapDetector.segments(from: samples, duration: duration, settings: settings).count, 2)
+    }
+
+    func testChunkCountIsBoundedByTapeLength() {
+        // No point splitting a two-minute tape across eight readers.
+        let settings = SamplingSettings.default
+        XCTAssertEqual(settings.resolvedChunkCount(duration: 60), 1)
+        XCTAssertGreaterThanOrEqual(settings.resolvedChunkCount(duration: 7200), 1)
+        XCTAssertLessThanOrEqual(settings.resolvedChunkCount(duration: 7200), 8)
+    }
+}
