@@ -123,7 +123,7 @@ public enum BurnInDateParser {
 
             // A four-digit leading field means ISO: 1992-04-05.
             if a > 1900 {
-                if let year = normaliseYear(a), isValid(year: year, month: b, day: c) {
+                if let year = normaliseYear(a), isValidDate(year: year, month: b, day: c) {
                     return (year, b, c)
                 }
                 continue
@@ -144,7 +144,7 @@ public enum BurnInDateParser {
 
             let month = order == .monthDayYear ? a : b
             let day = order == .monthDayYear ? b : a
-            if isValid(year: year, month: month, day: day) {
+            if isValidDate(year: year, month: month, day: day) {
                 return (year, month, day)
             }
         }
@@ -159,7 +159,7 @@ public enum BurnInDateParser {
                 guard let year = normaliseYear(Int(runs[yearIndex]) ?? -1) else { continue }
                 for dayIndex in runs.indices where dayIndex != yearIndex {
                     guard runs[dayIndex].count <= 2, let day = Int(runs[dayIndex]) else { continue }
-                    if isValid(year: year, month: month, day: day) {
+                    if isValidDate(year: year, month: month, day: day) {
                         return (day, year)
                     }
                 }
@@ -174,7 +174,7 @@ public enum BurnInDateParser {
             let head = String(single.dropLast(4))
             if let year = normaliseYear(Int(year4) ?? -1) {
                 for candidate in [head, String(head.prefix(1)), String(head.suffix(1))] {
-                    if let day = Int(candidate), isValid(year: year, month: month, day: day) {
+                    if let day = Int(candidate), isValidDate(year: year, month: month, day: day) {
                         return (day, year)
                     }
                 }
@@ -241,32 +241,6 @@ public enum BurnInDateParser {
 
     private static func digitRuns(in text: String) -> [String] {
         regexMatches("[0-9]+", in: text).compactMap { $0.value(at: 0) }
-    }
-
-    /// Two-digit years are unambiguous here: this is VHS, so `92` is 1992.
-    private static func normaliseYear(_ value: Int) -> Int? {
-        switch value {
-        case 1970...2035: return value
-        case 70...99: return 1900 + value
-        case 0...35: return 2000 + value
-        default: return nil
-        }
-    }
-
-    private static func isValid(year: Int, month: Int, day: Int) -> Bool {
-        guard (1970...2035).contains(year), (1...12).contains(month), day >= 1 else { return false }
-        return day <= daysInMonth(month: month, year: year)
-    }
-
-    private static func daysInMonth(month: Int, year: Int) -> Int {
-        switch month {
-        case 1, 3, 5, 7, 8, 10, 12: return 31
-        case 4, 6, 9, 11: return 30
-        case 2:
-            let isLeap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
-            return isLeap ? 29 : 28
-        default: return 0
-        }
     }
 
     /// 1-based month index for a token within one edit of an abbreviation.

@@ -90,8 +90,12 @@ public struct BurnInStamp: Codable, Equatable, Hashable, Sendable {
 public enum DateSource: String, Codable, Sendable {
     /// OCR'd off the picture. Most trustworthy: it is what the camera recorded.
     case burnIn
-    /// Parsed out of the source filename.
+    /// A single exact date parsed out of the source filename.
     case filename
+    /// The opening date of a range written on the filename — `7-6-90 - 12-12-90`
+    /// describes a whole tape, so for any one recording it is a bound, not a
+    /// date.
+    case filenameRange
     /// The source file's own creation date. A guess, and marked as one.
     case fileCreation
     /// Typed in during review.
@@ -102,14 +106,138 @@ public enum DateSource: String, Codable, Sendable {
         case .manual: return 0
         case .burnIn: return 1
         case .filename: return 2
-        case .fileCreation: return 3
+        case .filenameRange: return 3
+        case .fileCreation: return 4
         }
     }
 
-    /// Whether a date from this source is good enough to stand unqualified in
-    /// a filename. `fileCreation` is not — it gets an `_undated` marker.
+    /// Whether a date from this source can stand unqualified in a filename.
     public var isTrustworthy: Bool {
-        self != .fileCreation
+        marker == nil
+    }
+
+    /// Suffix appended to a filename so a guess never passes for a reading.
+    public var marker: String? {
+        switch self {
+        case .manual, .burnIn, .filename: return nil
+        case .filenameRange: return "est"
+        case .fileCreation: return "undated"
+        }
+    }
+}
+
+/// A date that may be missing its day, or its day and month.
+///
+/// Tape labels are written at whatever precision the writer bothered with:
+/// `12-25-91`, `8-93`, `12-2001`. Forcing these into a full date would invent
+/// precision that was never there.
+public struct PartialDate: Codable, Equatable, Hashable, Sendable {
+    public var year: Int
+    public var month: Int?
+    public var day: Int?
+
+    public init(year: Int, month: Int? = nil, day: Int? = nil) {
+        self.year = year
+        self.month = month
+        self.day = day
+    }
+
+    public var isExact: Bool { month != nil && day != nil }
+
+    /// The first instant this could mean — January 1st when only a year is
+    /// known, the 1st when only a month is.
+    public var earliest: BurnInStamp {
+        BurnInStamp(year: year, month: month ?? 1, day: day ?? 1)
+    }
+
+    /// The last instant this could mean.
+    public var latest: BurnInStamp {
+        let resolvedMonth = month ?? 12
+        let resolvedDay = day ?? daysInMonth(month: resolvedMonth, year: year)
+        return BurnInStamp(year: year, month: resolvedMonth, day: resolvedDay)
+    }
+
+    public var exactStamp: BurnInStamp? {
+        isExact ? earliest : nil
+    }
+
+    /// Rendered at the precision actually known: `1992-04-05`, `1993-08`, `1993`.
+    public var label: String {
+        guard let month else { return String(format: "%04d", year) }
+        guard let day else { return String(format: "%04d-%02d", year, month) }
+        return String(format: "%04d-%02d-%02d", year, month, day)
+    }
+}
+
+/// What a tape label says about when its contents were recorded.
+///
+/// `7-6-90 - 12-12-90` covers a whole cassette, so it cannot date any single
+/// recording on it. Its real value is as a bound: anything OCR reads outside
+/// this window is a misread, not a discovery.
+public struct FilenameDateRange: Codable, Equatable, Sendable {
+    public var start: PartialDate
+    /// Nil when the label named a single date, or trailed off unfinished.
+    public var end: PartialDate?
+    /// Set when the label trailed off — `12-25-93 -`. The start is still known
+    /// exactly; it is the extent that is not.
+    public var isOpenEnded: Bool
+
+    public init(start: PartialDate, end: PartialDate? = nil, isOpenEnded: Bool = false) {
+        self.start = start
+        self.end = end
+        self.isOpenEnded = isOpenEnded
+    }
+
+    /// A single exact date, when the label named one rather than a span.
+    ///
+    /// `12-25-93 -` does not qualify: it says when the tape *began*, not what
+    /// is on the rest of it.
+    public var singleExactDate: BurnInStamp? {
+        (end == nil && !isOpenEnded) ? start.exactStamp : nil
+    }
+
+    public var label: String {
+        if let end { return "\(start.label) … \(end.label)" }
+        if isOpenEnded { return "\(start.label) … ?" }
+        return start.label
+    }
+
+    /// Whether a reading is plausible for this tape.
+    ///
+    /// Slack is generous because these labels were written by hand, from
+    /// memory, years ago. The point is to reject a reading that is wrong by
+    /// years, not to police one that is wrong by a fortnight.
+    public func contains(_ stamp: BurnInStamp, slackDays: Int = 45) -> Bool {
+        let day = stamp.dayNumber
+        if day < start.earliest.dayNumber - slackDays { return false }
+        guard let end else { return true }
+        return day <= end.latest.dayNumber + slackDays
+    }
+}
+
+func daysInMonth(month: Int, year: Int) -> Int {
+    switch month {
+    case 1, 3, 5, 7, 8, 10, 12: return 31
+    case 4, 6, 9, 11: return 30
+    case 2:
+        let isLeap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+        return isLeap ? 29 : 28
+    default: return 0
+    }
+}
+
+func isValidDate(year: Int, month: Int, day: Int) -> Bool {
+    guard (1970...2035).contains(year), (1...12).contains(month), day >= 1 else { return false }
+    return day <= daysInMonth(month: month, year: year)
+}
+
+/// Two-digit years are unambiguous on home video: `90` is 1990, `02` is 2002.
+func normaliseYear(_ value: Int) -> Int? {
+    switch value {
+    case 1970...2035: return value
+    case 70...99: return 1900 + value
+    case 0...35: return 2000 + value
+    default: return nil
     }
 }
 
@@ -218,19 +346,27 @@ public struct TapeAnalysis: Codable, Sendable {
     public var segments: [Segment]
     /// Event name parsed from the source filename, offered to every segment.
     public var tapeEventName: String?
+    /// Catalogue number from the filename — `07`, `20A`.
+    public var tapeNumber: String?
+    /// The span the label claims the tape covers. Bounds every date on it.
+    public var dateRange: FilenameDateRange?
 
     public init(
         sourceURL: URL,
         info: MediaInfo,
         samples: [FrameSample],
         segments: [Segment],
-        tapeEventName: String? = nil
+        tapeEventName: String? = nil,
+        tapeNumber: String? = nil,
+        dateRange: FilenameDateRange? = nil
     ) {
         self.sourceURL = sourceURL
         self.info = info
         self.samples = samples
         self.segments = segments
         self.tapeEventName = tapeEventName
+        self.tapeNumber = tapeNumber
+        self.dateRange = dateRange
     }
 }
 

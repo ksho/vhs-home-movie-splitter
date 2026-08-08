@@ -105,6 +105,23 @@ final class SegmentNamingTests: XCTestCase {
         XCTAssertEqual(names, ["1992-04-05_01.mp4"])
     }
 
+    func testDateInferredFromATapeSpanIsMarkedEstimated() {
+        // `7-6-90 - 12-12-90` covers a whole cassette. The opening date sorts
+        // the segment; the marker stops it passing for a reading.
+        let names = namer.filenames(
+            for: [segment(date: dated(1990, 7, 6, source: .filenameRange), event: "Christmas")],
+            fileExtension: "mp4"
+        )
+        XCTAssertEqual(names, ["1990-07-06_Christmas_01_est.mp4"])
+    }
+
+    func testMarkersDistinguishTheTwoKindsOfGuess() {
+        XCTAssertNil(DateSource.burnIn.marker)
+        XCTAssertNil(DateSource.filename.marker)
+        XCTAssertEqual(DateSource.filenameRange.marker, "est")
+        XCTAssertEqual(DateSource.fileCreation.marker, "undated")
+    }
+
     // MARK: - Collisions
 
     func testNamesAreAlwaysUnique() {
@@ -123,6 +140,11 @@ final class SegmentNamingTests: XCTestCase {
         // A slash in a filename is not a character, it is a directory.
         XCTAssertEqual(SegmentNamer.slug("Mom's 50th / Party"), "Mom's-50th-Party")
         XCTAssertEqual(SegmentNamer.slug("Trip: Hawaii"), "Trip-Hawaii")
+    }
+
+    func testAmpersandAndPlusSurvive() {
+        // `Karl+Stephanie Bungee Jump` is a real label; the join is the name.
+        XCTAssertEqual(SegmentNamer.slug("Karl+Stephanie Bungee Jump"), "Karl+Stephanie-Bungee-Jump")
     }
 
     func testRunsOfSeparatorsCollapse() {

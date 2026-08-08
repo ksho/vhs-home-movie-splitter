@@ -10,6 +10,9 @@ public struct PipelineSettings: Sendable {
     public var clockSweepInterval: Double
     /// Frames recognised per segment when working out its date.
     public var ocrFramesPerSegment: Int
+    /// Phrases repeated across every file in a collection — `Home Movies` —
+    /// which carry no information and should not become event names.
+    public var ignoredFilenamePhrases: [String]
     public var useCache: Bool
 
     public static let `default` = PipelineSettings(
@@ -19,6 +22,7 @@ public struct PipelineSettings: Sendable {
         bottomStripFraction: 0.22,
         clockSweepInterval: 30,
         ocrFramesPerSegment: 16,
+        ignoredFilenamePhrases: FilenameParser.defaultIgnoredPhrases,
         useCache: true
     )
 
@@ -29,6 +33,7 @@ public struct PipelineSettings: Sendable {
         bottomStripFraction: Double,
         clockSweepInterval: Double,
         ocrFramesPerSegment: Int,
+        ignoredFilenamePhrases: [String] = FilenameParser.defaultIgnoredPhrases,
         useCache: Bool
     ) {
         self.sampling = sampling
@@ -37,6 +42,7 @@ public struct PipelineSettings: Sendable {
         self.bottomStripFraction = bottomStripFraction
         self.clockSweepInterval = clockSweepInterval
         self.ocrFramesPerSegment = ocrFramesPerSegment
+        self.ignoredFilenamePhrases = ignoredFilenamePhrases
         self.useCache = useCache
     }
 }
@@ -134,9 +140,19 @@ public struct SplitterPipeline: Sendable {
             }
         }
 
+        // Parsed before detection, not after, because the label's date span
+        // filters out impossible readings — and a bad reading left in would
+        // manufacture a clock-jump boundary that splits the tape at random.
+        let parsedName = FilenameParser.parse(
+            url,
+            numericOrder: settings.numericOrder,
+            ignoredPhrases: settings.ignoredFilenamePhrases
+        )
+        let credible = DateResolver.plausible(observations, within: parsedName.range)
+
         progress(PipelineProgress(stage: .detecting, fraction: 0, detail: nil))
         let clockBoundaries = DateResolver.clockBoundaries(
-            from: observations,
+            from: credible,
             toleranceMinutes: settings.detection.clockJumpToleranceMinutes
         )
         var segments = GapDetector.segments(
@@ -146,11 +162,6 @@ public struct SplitterPipeline: Sendable {
             settings: settings.detection
         )
         progress(PipelineProgress(stage: .detecting, fraction: 1, detail: "\(segments.count) segments"))
-
-        // Filename is a first-class date source, not a footnote: plenty of
-        // these tapes carry no burned-in stamp at all, and for those it is the
-        // only real date available.
-        let parsedName = FilenameParser.parse(url, numericOrder: settings.numericOrder)
 
         progress(PipelineProgress(stage: .readingDates, fraction: 0, detail: nil))
         segments = try await assignDates(
@@ -170,7 +181,9 @@ public struct SplitterPipeline: Sendable {
             info: info,
             samples: samples,
             segments: segments,
-            tapeEventName: parsedName.eventName
+            tapeEventName: parsedName.eventName,
+            tapeNumber: parsedName.tapeNumber,
+            dateRange: parsedName.range
         )
     }
 
@@ -230,7 +243,7 @@ public struct SplitterPipeline: Sendable {
             var copy = segment
             copy.date = DateResolver.resolve(
                 observations: observations,
-                filenameStamp: parsedName.stamp,
+                filenameRange: parsedName.range,
                 fileCreationDate: info.creationDate
             )
             copy.eventName = parsedName.eventName
@@ -319,7 +332,7 @@ public struct SplitterPipeline: Sendable {
         to directory: URL
     ) throws {
         var rows = [
-            "output,source,start_seconds,end_seconds,duration_seconds,date,time,date_source,confidence,start_reason,end_reason,status",
+            "output,source,tape_number,label_span,start_seconds,end_seconds,duration_seconds,date,time,date_source,confidence,start_reason,end_reason,status",
         ]
 
         for result in results {
@@ -328,6 +341,10 @@ public struct SplitterPipeline: Sendable {
             let fields = [
                 result.outputURL.lastPathComponent,
                 analysis.sourceURL.lastPathComponent,
+                analysis.tapeNumber ?? "",
+                // Kept alongside every row: it is what any burned-in reading
+                // was checked against, so a wrong label explains a wrong date.
+                analysis.dateRange?.label ?? "",
                 String(format: "%.3f", segment.start),
                 String(format: "%.3f", segment.end),
                 String(format: "%.3f", segment.duration),

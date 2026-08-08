@@ -68,19 +68,54 @@ somewhere real.
 ## Output
 
 ```
-1992-04-05_Marching-Band_01.mp4
-1992-04-05_Marching-Band_02.mp4
-2026-08-04_03_undated.mp4          <- no date found; file date, marked
-tape01-manifest.csv
+1990-09-03_01.mp4                  <- read off the tape
+1994-02-19_Alice-Shoulers-60th-Bday_01.mp4   <- single-day label
+1990-07-06_02_est.mp4              <- label spans the tape; opening date
+2026-08-04_03_undated.mp4          <- nothing known; file date
+tape08-manifest.csv
 ```
 
-Date leads so a folder sorts chronologically. The event name comes from the
-source filename. The `_undated` suffix means the date is the file's own
-timestamp — the date of the *transfer*, not of the recording — rather than
-anything read off the tape.
+Date leads so a folder sorts chronologically. Two markers distinguish the two
+kinds of guess: `_est` means the date came from a label covering the whole
+cassette, `_undated` means it came from the file's own timestamp — the date of
+the *transfer*, not of the recording. Anything unmarked was actually read.
 
 Time of day stays out of filenames and goes in the manifest, alongside source
-timecodes, which date source won, and its confidence.
+timecodes, the tape's catalogue number, the label's span, which date source
+won, and its confidence.
+
+## Tape labels
+
+Labels in this collection look like:
+
+```
+07. Home Movies 2-24-90 -.mp4
+08. Home Movies 7-6-90 - 12-12-90.mp4
+12. Home Movies 8-17-91 and 9-6-91.mp4
+19. Home Movies 8-93 - 12-25-93.mp4
+20A. Home Movies 2-19-94 only Alice Shouler's 60th Bday.mp4
+35. Home Movies St. Patrick's Christmas Show 12-2001.mp4
+```
+
+**These are spans, not dates.** `7-6-90 - 12-12-90` covers five months of
+cassette, so it cannot date any one recording on it. Taking the first date and
+stamping it on every segment would mislabel all of them but the first.
+
+What a span *is* good for is bounding. Any timestamp OCR reads outside the
+labelled window is a misread, and gets dropped before it can win a vote — or,
+worse, manufacture a clock-jump boundary and split the tape at random. Slack is
+45 days at each end, because these were written by hand from memory: the job is
+to reject a reading wrong by years, not police one wrong by a fortnight.
+
+Precision is preserved rather than invented. `8-93` stays August 1993, not
+August 1st. A label that names one day (`2-19-94 only ...`) does date its
+recordings; one that trails off (`2-24-90 -`) does not.
+
+The leading catalogue number is parsed out before date matching, so `07.` can
+never be mistaken for part of a date. `Home Movies` appears on every file and
+carries no information, so it is stripped — configurable via
+`ignoredFilenamePhrases`, since the phrase is whatever the person doing the
+transfer happened to type.
 
 ## How it works
 
@@ -172,3 +207,7 @@ file into QuickTime Player. If QuickTime opens it, this will too.
   nothing else changes.
 - **Year-only filenames** — `Christmas 1991` currently yields an event name but
   no date.
+- **Interpolating within a span** — segments on a tape labelled across five
+  months currently all take the opening date plus an index. Spreading them
+  across the span would sort better but fabricates precision, so it is off by
+  default and wants to be a deliberate choice.

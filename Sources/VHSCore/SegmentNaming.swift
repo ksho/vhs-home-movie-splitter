@@ -65,10 +65,10 @@ public struct SegmentNamer {
 
         parts.append(String(format: "%0\(indexWidth)d", index))
 
-        // Anything not actually read off the tape or the filename is a guess,
-        // and says so.
-        if let resolved, !resolved.source.isTrustworthy {
-            parts.append("undated")
+        // Anything that is a guess says so: `est` for a date inferred from a
+        // tape-spanning label, `undated` for the file's own timestamp.
+        if let marker = resolved?.source.marker {
+            parts.append(marker)
         }
 
         return parts.joined(separator: "_")
@@ -92,7 +92,7 @@ public struct SegmentNamer {
     /// Turns free text into a filename-safe fragment: `Marching Band` becomes
     /// `Marching-Band`.
     public static func slug(_ text: String, limit: Int = 60) -> String? {
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: " -'&"))
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: " -'&+"))
         let filtered = String(text.unicodeScalars.map { allowed.contains($0) ? Character($0) : " " })
 
         let words = filtered

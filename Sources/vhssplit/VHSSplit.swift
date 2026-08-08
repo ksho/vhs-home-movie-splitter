@@ -113,7 +113,8 @@ struct Probe: AsyncParsableCommand {
         if let created = info.creationDate {
             print("File date:   \(ISO8601DateFormatter().string(from: created))")
         }
-        print("Name date:   \(parsed.stamp?.isoDate ?? "none found")")
+        print("Tape number: \(parsed.tapeNumber ?? "none found")")
+        print("Label span:  \(parsed.range?.label ?? "none found")")
         print("Name event:  \(parsed.eventName ?? "none found")")
     }
 }
@@ -340,6 +341,14 @@ struct ClearCache: AsyncParsableCommand {
 func printSegmentTable(_ analysis: TapeAnalysis) {
     print("")
     print("\(analysis.sourceURL.lastPathComponent) — \(formatTimecode(analysis.info.duration)), \(analysis.segments.count) segments")
+    if let number = analysis.tapeNumber {
+        print("Tape number: \(number)")
+    }
+    if let range = analysis.dateRange {
+        // Worth showing: this span is what any burned-in reading is checked
+        // against, so a wrong label explains a lot of wrong dates.
+        print("Label span: \(range.label)")
+    }
     if let event = analysis.tapeEventName {
         print("Event name from filename: \(event)")
     }
@@ -350,10 +359,16 @@ func printSegmentTable(_ analysis: TapeAnalysis) {
     for (index, segment) in analysis.segments.enumerated() {
         let date = segment.date
         let dateText = date?.stamp.isoDate ?? "—"
-        let sourceText = date.map { stamp -> String in
-            // `fileCreation` is the transfer date, not the recording date.
-            stamp.source == .fileCreation ? "guess" : stamp.source.rawValue
-        } ?? "none"
+        // A trailing `~` marks a date that was inferred rather than read.
+        let sourceText: String
+        switch date?.source {
+        case .burnIn: sourceText = "burn-in"
+        case .filename: sourceText = "filename"
+        case .filenameRange: sourceText = "label ~"
+        case .fileCreation: sourceText = "file ~"
+        case .manual: sourceText = "manual"
+        case nil: sourceText = "none"
+        }
 
         let columns = [
             (String(index + 1), 1),

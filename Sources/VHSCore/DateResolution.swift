@@ -22,22 +22,46 @@ public enum DateResolver {
 
     // MARK: - Per-segment dates
 
+    /// Discards readings the tape label says are impossible.
+    ///
+    /// A cassette labelled `7-6-90 - 12-12-90` cannot contain footage from
+    /// 1996, so a reading of 1996 is a misread — and worth dropping before it
+    /// can win a vote or, worse, manufacture a clock-jump boundary.
+    public static func plausible(
+        _ observations: [StampObservation],
+        within range: FilenameDateRange?
+    ) -> [StampObservation] {
+        guard let range else { return observations }
+        return observations.filter { range.contains($0.stamp) }
+    }
+
     /// Picks the best available date for one segment.
     ///
-    /// Burn-in beats the filename beats the file's own timestamp, because that
-    /// is the order in which they are actually evidence of when the recording
-    /// happened. A file creation date is the date of the *transfer*, so it is
-    /// a last resort and stays marked as a guess.
+    /// Burn-in beats an exact filename date beats a range's opening date beats
+    /// the file's own timestamp — the order in which they are actually
+    /// evidence of when the recording happened.
+    ///
+    /// The range case matters most in practice. `7-6-90 - 12-12-90` covers a
+    /// whole cassette, so it dates no single recording on it; the opening date
+    /// is used to keep things sorted and ordered, and marked `est` so it never
+    /// passes for a reading.
     public static func resolve(
         observations: [StampObservation],
-        filenameStamp: BurnInStamp?,
+        filenameRange: FilenameDateRange?,
         fileCreationDate: Date?
     ) -> DatedStamp? {
-        if let voted = vote(on: observations) {
+        if let voted = vote(on: plausible(observations, within: filenameRange)) {
             return voted
         }
-        if let filenameStamp {
-            return DatedStamp(stamp: filenameStamp, source: .filename, confidence: 1.0)
+        if let exact = filenameRange?.singleExactDate {
+            return DatedStamp(stamp: exact, source: .filename, confidence: 1.0)
+        }
+        if let filenameRange {
+            return DatedStamp(
+                stamp: filenameRange.start.earliest,
+                source: .filenameRange,
+                confidence: 0.5
+            )
         }
         return SegmentNamer.fallbackStamp(from: fileCreationDate)
     }

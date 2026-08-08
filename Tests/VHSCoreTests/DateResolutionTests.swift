@@ -45,44 +45,136 @@ final class DateResolutionTests: XCTestCase {
 
     // MARK: - Source precedence
 
-    func testBurnInBeatsFilename() {
+    /// `08. Home Movies 7-6-90 - 12-12-90` — a whole cassette, not a recording.
+    private let tapeSpan = FilenameDateRange(
+        start: PartialDate(year: 1990, month: 7, day: 6),
+        end: PartialDate(year: 1990, month: 12, day: 12)
+    )
+
+    func testBurnInBeatsTheLabel() {
         let observations = [
-            StampObservation(time: 0, stamp: stamp(26)),
-            StampObservation(time: 10, stamp: stamp(26)),
+            StampObservation(time: 0, stamp: BurnInStamp(year: 1990, month: 9, day: 3)),
+            StampObservation(time: 10, stamp: BurnInStamp(year: 1990, month: 9, day: 3)),
         ]
         let result = DateResolver.resolve(
             observations: observations,
-            filenameStamp: BurnInStamp(year: 1985, month: 1, day: 1),
+            filenameRange: tapeSpan,
             fileCreationDate: Date()
         )
         XCTAssertEqual(result?.source, .burnIn)
-        XCTAssertEqual(result?.stamp.dateOnly, stamp(26))
+        XCTAssertEqual(result?.stamp.dateOnly, BurnInStamp(year: 1990, month: 9, day: 3))
     }
 
-    func testFilenameUsedWhenNothingIsLegible() {
+    func testSingleDayLabelDatesTheRecording() {
         let result = DateResolver.resolve(
             observations: [],
-            filenameStamp: BurnInStamp(year: 1992, month: 4, day: 5),
+            filenameRange: FilenameDateRange(start: PartialDate(year: 1994, month: 2, day: 19)),
             fileCreationDate: Date()
         )
         XCTAssertEqual(result?.source, .filename)
-        XCTAssertEqual(result?.stamp.dateOnly, BurnInStamp(year: 1992, month: 4, day: 5))
+        XCTAssertEqual(result?.stamp.dateOnly, BurnInStamp(year: 1994, month: 2, day: 19))
+        XCTAssertTrue(result?.source.isTrustworthy ?? false)
+    }
+
+    func testSpanningLabelOnlyEstimates() {
+        // The label covers five months of tape, so its opening date orders the
+        // segments but cannot claim to date them.
+        let result = DateResolver.resolve(
+            observations: [],
+            filenameRange: tapeSpan,
+            fileCreationDate: Date()
+        )
+        XCTAssertEqual(result?.source, .filenameRange)
+        XCTAssertEqual(result?.stamp.dateOnly, BurnInStamp(year: 1990, month: 7, day: 6))
+        XCTAssertEqual(result?.source.marker, "est")
+    }
+
+    func testMonthPrecisionLabelResolvesToTheFirst() {
+        let result = DateResolver.resolve(
+            observations: [],
+            filenameRange: FilenameDateRange(start: PartialDate(year: 2001, month: 12)),
+            fileCreationDate: nil
+        )
+        XCTAssertEqual(result?.source, .filenameRange)
+        XCTAssertEqual(result?.stamp.dateOnly, BurnInStamp(year: 2001, month: 12, day: 1))
     }
 
     func testFileDateIsTheLastResortAndIsMarkedAsAGuess() {
         let result = DateResolver.resolve(
             observations: [],
-            filenameStamp: nil,
+            filenameRange: nil,
             fileCreationDate: Date()
         )
         XCTAssertEqual(result?.source, .fileCreation)
-        XCTAssertFalse(result?.source.isTrustworthy ?? true)
+        XCTAssertEqual(result?.source.marker, "undated")
     }
 
     func testNothingAvailableYieldsNothing() {
         XCTAssertNil(
-            DateResolver.resolve(observations: [], filenameStamp: nil, fileCreationDate: nil)
+            DateResolver.resolve(observations: [], filenameRange: nil, fileCreationDate: nil)
         )
+    }
+
+    // MARK: - The label as a validator
+
+    func testReadingsOutsideTheLabelledSpanAreDiscarded() {
+        // Two frames agreeing on 1996 would otherwise win the vote outright,
+        // on a cassette the label says ended in 1990.
+        let observations = [
+            StampObservation(time: 0, stamp: BurnInStamp(year: 1996, month: 3, day: 2)),
+            StampObservation(time: 10, stamp: BurnInStamp(year: 1996, month: 3, day: 2)),
+        ]
+        let result = DateResolver.resolve(
+            observations: observations,
+            filenameRange: tapeSpan,
+            fileCreationDate: nil
+        )
+        XCTAssertEqual(result?.source, .filenameRange)
+    }
+
+    func testMisreadsLoseToPlausibleReadings() {
+        let observations = [
+            StampObservation(time: 0, stamp: BurnInStamp(year: 1996, month: 3, day: 2)),
+            StampObservation(time: 10, stamp: BurnInStamp(year: 1996, month: 3, day: 2)),
+            StampObservation(time: 20, stamp: BurnInStamp(year: 1990, month: 9, day: 3)),
+            StampObservation(time: 30, stamp: BurnInStamp(year: 1990, month: 9, day: 3)),
+        ]
+        let result = DateResolver.resolve(
+            observations: observations,
+            filenameRange: tapeSpan,
+            fileCreationDate: nil
+        )
+        XCTAssertEqual(result?.source, .burnIn)
+        XCTAssertEqual(result?.stamp.dateOnly, BurnInStamp(year: 1990, month: 9, day: 3))
+    }
+
+    func testFilteringIsSkippedWhenTheLabelSaysNothing() {
+        let observations = [
+            StampObservation(time: 0, stamp: stamp(26)),
+            StampObservation(time: 10, stamp: stamp(26)),
+        ]
+        XCTAssertEqual(DateResolver.plausible(observations, within: nil).count, 2)
+    }
+
+    func testAMisreadCannotManufactureABoundary() {
+        // A stray 1996 reading in the middle of a 1990 tape would otherwise
+        // look like a date change and split the tape there.
+        let real = BurnInStamp(year: 1990, month: 9, day: 3)
+        let misread = BurnInStamp(year: 1996, month: 3, day: 2)
+        let observations = [
+            StampObservation(time: 0, stamp: real),
+            StampObservation(time: 30, stamp: real),
+            StampObservation(time: 45, stamp: real),
+            StampObservation(time: 60, stamp: misread),
+            StampObservation(time: 90, stamp: misread),
+        ]
+        XCTAssertFalse(DateResolver.clockBoundaries(from: observations).isEmpty)
+
+        // Enough readings survive the filter to still be able to find a
+        // boundary — there just isn't one, which is the point.
+        let credible = DateResolver.plausible(observations, within: tapeSpan)
+        XCTAssertEqual(credible.count, 3)
+        XCTAssertTrue(DateResolver.clockBoundaries(from: credible).isEmpty)
     }
 
     // MARK: - Clock jumps
