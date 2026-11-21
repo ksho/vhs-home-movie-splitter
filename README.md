@@ -180,19 +180,27 @@ is why it can be tested properly and why the GUI can reuse all of it.
 
 ## Why no FFmpeg
 
-The Mac App Store is a requirement, and that rules FFmpeg out — not only its
-GPL builds. LGPL §6 requires that users be able to relink against a modified
-library, which a sealed, signed, sandboxed bundle cannot offer. This is what
-got VLC pulled from the store. Everything here is AVFoundation, VideoToolbox
-and Vision.
+The Mac App Store is a requirement. GPL builds of FFmpeg are out — that is
+what got VLC pulled in 2011. LGPL builds are a grey area rather than a hard
+no: LGPL asks that users be able to relink against a modified library, which a
+signed store bundle cannot offer directly, but at least one developer has
+publicly documented passing Mac App Store review in 2026 with statically
+linked LGPL libmpv/FFmpeg, a written source offer, and object files on
+request. FFmpeg's own compliance checklist asks for dynamic linking, so that
+route rests on one reading of the licence and wants a lawyer's opinion before
+anything is sold on it.
 
-That has a second benefit: decoding H.264 through VideoToolbox uses a decoder
-Apple has already licensed for macOS, which keeps codec patent exposure off
-this project. Export never decodes at all.
+So version 1 is AVFoundation, VideoToolbox and Vision only: no licence
+question at all, and H.264 decodes through a decoder Apple has already
+licensed. An LGPL FFmpeg `MediaBackend` remains a real option later for
+formats Apple cannot read.
 
-The cost is container support. AVFoundation reads MP4/MOV fine, but macOS lost
-MPEG-2 program stream and most AVI support years ago. **Quick test:** drag a
-file into QuickTime Player. If QuickTime opens it, this will too.
+The cost is format coverage. MP4/MOV with H.264, HEVC, MPEG-4, ProRes, DV or
+Motion JPEG is safe. AVI, raw DV, MPEG-2 and transport streams are
+"test, don't assume". MKV, WMV, and lossless capture codecs (HuffYUV,
+Lagarith, FFV1) are not readable natively at all. **Quick test:** `vhssplit
+probe <file>`, or drag the file into QuickTime Player — if QuickTime opens it,
+this will too.
 
 ## Roadmap
 
