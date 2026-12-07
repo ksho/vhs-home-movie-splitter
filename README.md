@@ -10,16 +10,12 @@ or failing both from the file's own date, clearly marked as a guess.
 
 ## Status
 
-**Step 1 of 2.** This is the core library plus a command-line tool. The SwiftUI
-app comes next and will sit on top of the same `VHSCore` package.
-
-> **Not yet compiled.** This was written in a Linux container with no Swift
-> toolchain, so nothing here has been built or run. The deterministic layers —
-> gap detection, date parsing, filename parsing, naming — have thorough unit
-> tests that run without any media files, and those are the parts to trust
-> first. The AVFoundation and Vision layers are written carefully against the
-> documented APIs but are unverified. Expect to fix compile errors on the first
-> `swift build`.
+> **Work in progress — does not build.** Nothing here has ever been compiled
+> or run, and the latest commits are mid-change: the pipeline, command-line
+> tool and several tests have not caught up with the detection and naming
+> code. Sections below describe the intended design and are partly out of
+> date. **Start with [docs/PLAN.md](docs/PLAN.md)**, which has the current
+> decisions, the state of each file, known gaps and the build order.
 
 ```sh
 swift build
