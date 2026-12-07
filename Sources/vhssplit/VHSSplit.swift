@@ -34,6 +34,12 @@ struct DetectionOptions: ParsableArguments {
     @Option(help: "Frame-to-frame change above which a frame may be analog snow (0-1).")
     var noiseDelta: Double = DetectionSettings.default.noiseTemporalDeltaThreshold
 
+    @Option(help: "Mean blue-minus-luma above which a flat, still frame is a blue screen (0-1).")
+    var blueChroma: Double = DetectionSettings.default.blueChromaThreshold
+
+    @Option(help: "Audio level (RMS, 0-1) below which a black stretch counts as silent.")
+    var silenceLevel: Double = DetectionSettings.default.silenceLevelThreshold
+
     @Option(help: "Shortest blank stretch cut automatically, in seconds.")
     var minGap: Double = DetectionSettings.default.minGapDuration
 
@@ -67,6 +73,8 @@ struct DetectionOptions: ParsableArguments {
         settings.detection.blackStdDevCeiling = blackFlatness
         settings.detection.noiseStdDevThreshold = noiseDeviation
         settings.detection.noiseTemporalDeltaThreshold = noiseDelta
+        settings.detection.blueChromaThreshold = blueChroma
+        settings.detection.silenceLevelThreshold = silenceLevel
         settings.detection.minGapDuration = minGap
         settings.detection.suggestGapDuration = suggestGap
         settings.detection.boundaryMargin = boundaryMargin
@@ -138,15 +146,19 @@ struct Analyze: AsyncParsableCommand {
     @Argument(help: "Video file to analyse.")
     var input: String
 
+    @Option(help: "Session file holding this tape's saved edits. Created if missing.")
+    var session: String?
+
     @OptionGroup var options: DetectionOptions
 
     func run() async throws {
         let url = URL(fileURLWithPath: input)
         let pipeline = SplitterPipeline()
-        let analysis = try await pipeline.analyse(
+        let analysis = try await analyseApplyingSession(
+            pipeline: pipeline,
             url: url,
-            settings: options.pipelineSettings,
-            progress: reportProgress
+            options: options,
+            sessionPath: session
         )
         clearProgressLine()
         printSegmentTable(analysis)
@@ -164,7 +176,9 @@ struct Plot: AsyncParsableCommand {
         Run this first on a tape you know well. The strip shows how every \
         sampled instant was classified; the histograms show where your \
         black level and noise floor actually sit. Set --black-luma just above \
-        the black cluster and --noise-deviation just below the snow cluster.
+        the black cluster and --noise-deviation just below the snow cluster. \
+        A black stretch is cut automatically only when the audio strip shows it \
+        silent; blue screens are marked "=" on the timeline.
         """
     )
 
@@ -220,6 +234,7 @@ struct Plot: AsyncParsableCommand {
         }
 
         printTimeline(samples: samples, duration: info.duration, settings: settings.detection)
+        printAudioStrip(samples: samples, duration: info.duration, settings: settings.detection)
         printHistogram(
             title: "Mean luma  (black gaps cluster at the left)",
             values: samples.map(\.meanLuma),
@@ -239,27 +254,59 @@ struct Plot: AsyncParsableCommand {
             markerLabel: "--noise-delta"
         )
 
+        printHistogram(
+            title: "Blue chroma  (blue screens cluster at the right)",
+            values: samples.map(\.blueChroma),
+            marker: settings.detection.blueChromaThreshold,
+            markerLabel: "--blue-chroma"
+        )
+        let audioLevels = samples.compactMap(\.audioLevel)
+        if audioLevels.isEmpty {
+            print("\nAudio level: no readings, so black stretches can only be suggested cuts.")
+        } else {
+            printHistogram(
+                title: "Audio level  (silence clusters at the left)",
+                values: audioLevels,
+                marker: settings.detection.silenceLevelThreshold,
+                markerLabel: "--silence-level"
+            )
+        }
+
         let gaps = GapDetector.findGaps(in: samples, settings: settings.detection)
         print("\nGaps found at current thresholds: \(gaps.count)")
         for gap in gaps {
+            let verdict = GapDetector.isAutomaticCut(gap, settings: settings.detection)
+                ? "automatic cut"
+                : "suggestion only"
             print(String(
-                format: "  %@ -> %@  (%.1fs, %@)",
+                format: "  %@ -> %@  (%.1fs, %@, audio %@, %@)",
                 formatTimecode(gap.start),
                 formatTimecode(gap.end),
                 gap.duration,
-                gap.kind.rawValue
+                gap.kind.rawValue,
+                gap.audio.rawValue,
+                verdict
             ))
         }
 
         if let csv {
-            let rows = ["time,mean_luma,std_dev,temporal_delta,class"] + samples.map { sample in
-                [
-                    String(format: "%.3f", sample.time),
-                    String(format: "%.5f", sample.meanLuma),
-                    String(format: "%.5f", sample.stdDevLuma),
-                    String(format: "%.5f", sample.temporalDelta),
-                    GapDetector.classify(sample, settings: settings.detection).rawValue,
-                ].joined(separator: ",")
+            let header = "time,mean_luma,std_dev,temporal_delta,blue_chroma,audio_level,class"
+            var rows = [header]
+            for sample in samples {
+                var fields: [String] = []
+                fields.append(String(format: "%.3f", sample.time))
+                fields.append(String(format: "%.5f", sample.meanLuma))
+                fields.append(String(format: "%.5f", sample.stdDevLuma))
+                fields.append(String(format: "%.5f", sample.temporalDelta))
+                fields.append(String(format: "%.5f", sample.blueChroma))
+                // Left empty, not zero, when there was no audio reading.
+                if let level = sample.audioLevel {
+                    fields.append(String(format: "%.5f", level))
+                } else {
+                    fields.append("")
+                }
+                fields.append(GapDetector.classify(sample, settings: settings.detection).rawValue)
+                rows.append(fields.joined(separator: ","))
             }
             try rows.joined(separator: "\n").appending("\n")
                 .write(to: URL(fileURLWithPath: csv), atomically: true, encoding: .utf8)
@@ -284,15 +331,19 @@ struct Split: AsyncParsableCommand {
     @Flag(name: .shortAndLong, help: "Show what would be written without writing it.")
     var dryRun: Bool = false
 
+    @Option(help: "Session file holding this tape's saved edits. Created if missing.")
+    var session: String?
+
     @OptionGroup var options: DetectionOptions
 
     func run() async throws {
         let url = URL(fileURLWithPath: input)
         let pipeline = SplitterPipeline()
-        let analysis = try await pipeline.analyse(
+        let analysis = try await analyseApplyingSession(
+            pipeline: pipeline,
             url: url,
-            settings: options.pipelineSettings,
-            progress: reportProgress
+            options: options,
+            sessionPath: session
         )
         clearProgressLine()
         printSegmentTable(analysis)
@@ -345,6 +396,68 @@ struct ClearCache: AsyncParsableCommand {
     func run() async throws {
         try AnalysisCache().clear()
         print("Analysis cache cleared.")
+    }
+}
+
+// MARK: - Session
+
+/// Analyses a tape and, when a session file is given, replays that tape's
+/// saved edits over the result.
+///
+/// With a session, `--apply-suggestions` is written into the session as
+/// accepted suggestions instead of being applied on the spot, so the choice
+/// is kept and can be undone like any other edit. Edits that no longer match
+/// a cut are listed, never dropped.
+func analyseApplyingSession(
+    pipeline: SplitterPipeline,
+    url: URL,
+    options: DetectionOptions,
+    sessionPath: String?
+) async throws -> TapeAnalysis {
+    var settings = options.pipelineSettings
+    guard let sessionPath else {
+        return try await pipeline.analyse(url: url, settings: settings, progress: reportProgress)
+    }
+
+    // The edits decide which suggestions become cuts, so the analysis itself
+    // must not apply them.
+    settings.applySuggestions = false
+    let analysis = try await pipeline.analyse(url: url, settings: settings, progress: reportProgress)
+
+    let sessionURL = URL(fileURLWithPath: sessionPath)
+    let fingerprint = try TapeFingerprint.compute(for: url, duration: analysis.info.duration)
+    var session = try TapeSession.loadOrCreate(at: sessionURL, fingerprint: fingerprint)
+
+    var edited = session.applied(to: analysis, settings: settings.detection)
+    if options.applySuggestions && !edited.analysis.suggestedCuts.isEmpty {
+        for cut in edited.analysis.suggestedCuts {
+            session.append(.acceptSuggestion(at: cut.time))
+        }
+        try session.save(to: sessionURL)
+        edited = session.applied(to: analysis, settings: settings.detection)
+    } else if !FileManager.default.fileExists(atPath: sessionURL.path) {
+        try session.save(to: sessionURL)
+    }
+
+    clearProgressLine()
+    if !edited.orphaned.isEmpty {
+        print("Saved edits that match no cut (kept in the session, changing nothing):")
+        for edit in edited.orphaned {
+            print("  \(describeEdit(edit))")
+        }
+    }
+    return edited.analysis
+}
+
+func describeEdit(_ edit: TapeEdit) -> String {
+    switch edit {
+    case .acceptSuggestion(let time): return "accept suggestion at \(formatTimecode(time))"
+    case .rejectCut(let time): return "reject cut at \(formatTimecode(time))"
+    case .addCut(let time): return "add cut at \(formatTimecode(time))"
+    case .moveCut(let from, let to): return "move cut \(formatTimecode(from)) to \(formatTimecode(to))"
+    case .excludeSegment(let time): return "exclude segment at \(formatTimecode(time))"
+    case .includeSegment(let time): return "include segment at \(formatTimecode(time))"
+    case .renameSegment(let time, let name): return "rename segment at \(formatTimecode(time)) to \(name)"
     }
 }
 
@@ -489,13 +602,36 @@ func printTimeline(samples: [FrameSample], duration: Double, settings: Detection
         case .content: columns[index] = "#"
         case .black: columns[index] = "."
         case .noise: columns[index] = "~"
+        case .flatColor: columns[index] = "="
         }
     }
 
-    print("\nTimeline   # content   . black   ~ snow   (blank = no samples)")
+    print("\nTimeline   # content   . black   ~ snow   = blue   (blank = no samples)")
     print("  " + String(columns))
     print("  " + String(repeating: "-", count: width))
     print("  \(formatTimecode(0))" + String(repeating: " ", count: max(1, width - 16)) + formatTimecode(duration))
+}
+
+/// One character per column of tape for the audio: silent, sound, or no reading.
+func printAudioStrip(samples: [FrameSample], duration: Double, settings: DetectionSettings) {
+    let width = 100
+    guard duration > 0 else { return }
+
+    var loudest = [Double?](repeating: nil, count: width)
+    for sample in samples {
+        guard let level = sample.audioLevel else { continue }
+        let column = min(width - 1, max(0, Int(sample.time / duration * Double(width))))
+        loudest[column] = max(loudest[column] ?? 0, level)
+    }
+
+    var columns = [Character](repeating: " ", count: width)
+    for index in 0..<width {
+        guard let level = loudest[index] else { continue }
+        columns[index] = level < settings.silenceLevelThreshold ? "_" : "|"
+    }
+
+    print("\nAudio      _ silent   | sound   (blank = no reading)")
+    print("  " + String(columns))
 }
 
 /// Where the values actually cluster, so thresholds can be set from evidence.

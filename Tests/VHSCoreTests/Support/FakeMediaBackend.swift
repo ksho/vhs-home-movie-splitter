@@ -13,11 +13,15 @@ struct FakeMediaBackend: MediaBackend {
         var start: Double
         var end: Double
         var kind: FrameClass
+        /// Whether there is sound during the stretch. Only read when the
+        /// backend has an audio track.
+        var loud: Bool
 
-        init(_ start: Double, _ end: Double, _ kind: FrameClass) {
+        init(_ start: Double, _ end: Double, _ kind: FrameClass, loud: Bool = false) {
             self.start = start
             self.end = end
             self.kind = kind
+            self.loud = loud
         }
     }
 
@@ -30,37 +34,69 @@ struct FakeMediaBackend: MediaBackend {
     var denseStep: Double
     /// When set, dense windows come back entirely blank, whatever the script says.
     var denseAlwaysBlank: Bool
+    /// Whether the tape has an audio track. When it does, picture carries
+    /// sound and a stretch carries sound only if marked `loud`.
+    var hasAudio: Bool
 
     init(
         duration: Double,
         stretches: [Stretch] = [],
         denseStep: Double = 0.1,
-        denseAlwaysBlank: Bool = false
+        denseAlwaysBlank: Bool = false,
+        hasAudio: Bool = false
     ) {
         self.duration = duration
         self.stretches = stretches
         self.denseStep = denseStep
         self.denseAlwaysBlank = denseAlwaysBlank
+        self.hasAudio = hasAudio
     }
 
-    func kind(at time: Double) -> FrameClass {
+    private func stretch(at time: Double) -> Stretch? {
         let slack = 1e-9
         for stretch in stretches {
             if time >= stretch.start - slack && time < stretch.end - slack {
-                return stretch.kind
+                return stretch
             }
         }
-        return .content
+        return nil
     }
 
-    static func sample(at time: Double, kind: FrameClass) -> FrameSample {
+    func kind(at time: Double) -> FrameClass {
+        return stretch(at: time)?.kind ?? .content
+    }
+
+    /// The level a reading at `time` would show: nil without an audio track,
+    /// otherwise loud over picture and over any stretch marked loud.
+    func audioLevel(at time: Double) -> Double? {
+        guard hasAudio else { return nil }
+        let loud = stretch(at: time)?.loud ?? true
+        return loud ? 0.2 : 0.0
+    }
+
+    static func sample(at time: Double, kind: FrameClass, audioLevel: Double? = nil) -> FrameSample {
         switch kind {
         case .content:
-            return FrameSample(time: time, meanLuma: 0.40, stdDevLuma: 0.15, temporalDelta: 0.05)
+            return FrameSample(
+                time: time, meanLuma: 0.40, stdDevLuma: 0.15, temporalDelta: 0.05, audioLevel: audioLevel
+            )
         case .black:
-            return FrameSample(time: time, meanLuma: 0.03, stdDevLuma: 0.01, temporalDelta: 0.005)
+            return FrameSample(
+                time: time, meanLuma: 0.03, stdDevLuma: 0.01, temporalDelta: 0.005, audioLevel: audioLevel
+            )
         case .noise:
-            return FrameSample(time: time, meanLuma: 0.50, stdDevLuma: 0.35, temporalDelta: 0.40)
+            return FrameSample(
+                time: time, meanLuma: 0.50, stdDevLuma: 0.35, temporalDelta: 0.40, audioLevel: audioLevel
+            )
+        case .flatColor:
+            return FrameSample(
+                time: time,
+                meanLuma: 0.11,
+                stdDevLuma: 0.01,
+                temporalDelta: 0.005,
+                blueChroma: 0.8,
+                audioLevel: audioLevel
+            )
         }
     }
 
@@ -71,7 +107,7 @@ struct FakeMediaBackend: MediaBackend {
             width: 640,
             height: 480,
             nominalFrameRate: 30,
-            hasAudio: false,
+            hasAudio: hasAudio,
             passthroughFileExtension: "mp4"
         )
     }
@@ -91,7 +127,9 @@ struct FakeMediaBackend: MediaBackend {
         var index = 0
         while Double(index) * interval < duration - 1e-9 {
             let time = Double(index) * interval
-            samples.append(FakeMediaBackend.sample(at: time, kind: kind(at: time)))
+            samples.append(
+                FakeMediaBackend.sample(at: time, kind: kind(at: time), audioLevel: audioLevel(at: time))
+            )
             index += 1
         }
         return samples

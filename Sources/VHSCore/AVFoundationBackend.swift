@@ -1,3 +1,4 @@
+import AudioToolbox
 import AVFoundation
 import CoreGraphics
 import Foundation
@@ -132,7 +133,96 @@ public struct AVFoundationBackend: MediaBackend {
 
         var sorted = collected.sorted { $0.time < $1.time }
         Self.backfillFirstDelta(&sorted)
+
+        // Read after the picture, on its own reader: the audio is a separate
+        // track and costs little beside the video. Without a reading, a
+        // sample's level stays nil.
+        if info.hasAudio, !sorted.isEmpty {
+            let levels = await Self.audioLevels(url: url, interval: interval, windowCount: totalSamples)
+            for index in sorted.indices {
+                let window = Int((sorted[index].time / interval).rounded())
+                if window >= 0, window < levels.count {
+                    sorted[index].audioLevel = levels[window]
+                }
+            }
+        }
         return sorted
+    }
+
+    // MARK: - Audio
+
+    /// Sample rate the audio is decoded at. Speech and room noise are all
+    /// this needs, and a low rate keeps the pass cheap.
+    private static let audioAnalysisRate = 8000.0
+
+    /// The loudness of each sampling window: the root-mean-square of the
+    /// decoded audio, normalised 0...1. Window `i` is centred on the time of
+    /// sample `i`, `i * interval`. A window with no audio in it, or every
+    /// window if the audio cannot be read, is nil.
+    static func audioLevels(url: URL, interval: Double, windowCount: Int) async -> [Double?] {
+        let unknown = [Double?](repeating: nil, count: windowCount)
+        guard windowCount > 0, interval > 0 else { return unknown }
+
+        let asset = AVURLAsset(url: url)
+        let loaded = try? await asset.loadTracks(withMediaType: .audio)
+        guard let track = loaded?.first else { return unknown }
+
+        let outputSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: audioAnalysisRate,
+            AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false,
+        ]
+        guard let reader = try? AVAssetReader(asset: asset) else { return unknown }
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: outputSettings)
+        guard reader.canAdd(output) else { return unknown }
+        reader.add(output)
+        guard reader.startReading() else { return unknown }
+
+        var sums = [Double](repeating: 0, count: windowCount)
+        var counts = [Int](repeating: 0, count: windowCount)
+        let floatSize = MemoryLayout<Float>.size
+
+        while let buffer = output.copyNextSampleBuffer() {
+            guard let block = CMSampleBufferGetDataBuffer(buffer) else { continue }
+            let floatCount = CMBlockBufferGetDataLength(block) / floatSize
+            guard floatCount > 0 else { continue }
+
+            var values = [Float](repeating: 0, count: floatCount)
+            let status = values.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) -> OSStatus in
+                guard let address = raw.baseAddress else { return -1 }
+                return CMBlockBufferCopyDataBytes(
+                    block,
+                    atOffset: 0,
+                    dataLength: floatCount * floatSize,
+                    destination: address
+                )
+            }
+            guard status == kCMBlockBufferNoErr else { continue }
+
+            let start = CMSampleBufferGetPresentationTimeStamp(buffer).seconds
+            for index in 0..<floatCount {
+                let time = start + Double(index) / audioAnalysisRate
+                let window = Int((time / interval).rounded())
+                guard window >= 0, window < windowCount else { continue }
+                let value = Double(values[index])
+                sums[window] += value * value
+                counts[window] += 1
+            }
+        }
+
+        // A reader that failed part-way gives readings that stop short;
+        // silence must never be inferred from them.
+        guard reader.status != .failed else { return unknown }
+
+        var levels = [Double?](repeating: nil, count: windowCount)
+        for window in 0..<windowCount where counts[window] > 0 {
+            levels[window] = (sums[window] / Double(counts[window])).squareRoot()
+        }
+        return levels
     }
 
     /// The first frame has nothing before it to differ from, so its delta is
@@ -165,7 +255,7 @@ public struct AVFoundationBackend: MediaBackend {
             track: track,
             outputSettings: [
                 kCVPixelBufferPixelFormatTypeKey as String:
-                    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                    kCVPixelFormatType_32BGRA,
             ]
         )
         output.alwaysCopiesSampleData = false
@@ -181,27 +271,27 @@ public struct AVFoundationBackend: MediaBackend {
             throw VHSError.unreadableAsset(url, reader.error?.localizedDescription ?? "Reader failed to start.")
         }
 
-        var frames: [(time: Double, luma: [UInt8])] = []
+        // Each frame goes through the same reduction and statistics as the
+        // coarse pass, so a class means the same thing from either.
+        var frames: [(time: Double, statistics: FrameStatistics)] = []
         while let buffer = output.copyNextSampleBuffer() {
             guard let pixels = CMSampleBufferGetImageBuffer(buffer),
-                  let luma = lumaBytes(
+                  let reduced = reducedPixels(
                       from: pixels,
                       width: settings.analysisWidth,
                       height: settings.analysisHeight
                   )
             else { continue }
-            frames.append((CMSampleBufferGetPresentationTimeStamp(buffer).seconds, luma))
+            frames.append((CMSampleBufferGetPresentationTimeStamp(buffer).seconds, frameStatistics(of: reduced)))
         }
         frames.sort { $0.time < $1.time }
 
         var samples: [FrameSample] = []
         samples.reserveCapacity(frames.count)
-        for (index, frame) in frames.enumerated() {
-            let stats = lumaStatistics(frame.luma)
-            let delta = index > 0 ? meanAbsoluteDifference(frames[index - 1].luma, frame.luma) : 0
-            samples.append(
-                FrameSample(time: frame.time, meanLuma: stats.mean, stdDevLuma: stats.stdDev, temporalDelta: delta)
-            )
+        var previous: [UInt8]?
+        for frame in frames {
+            samples.append(makeSample(time: frame.time, statistics: frame.statistics, previousLuma: previous))
+            previous = frame.statistics.luma
         }
         Self.backfillFirstDelta(&samples)
         return samples
@@ -241,7 +331,7 @@ public struct AVFoundationBackend: MediaBackend {
                 await onSample()
                 continue
             }
-            guard let luma = grayscaleBytes(
+            guard let reduced = reducedPixels(
                 from: generated.image,
                 width: settings.analysisWidth,
                 height: settings.analysisHeight
@@ -250,17 +340,9 @@ public struct AVFoundationBackend: MediaBackend {
                 continue
             }
 
-            let stats = lumaStatistics(luma)
-            let delta = previous.map { meanAbsoluteDifference($0, luma) } ?? 0
-            samples.append(
-                FrameSample(
-                    time: time,
-                    meanLuma: stats.mean,
-                    stdDevLuma: stats.stdDev,
-                    temporalDelta: delta
-                )
-            )
-            previous = luma
+            let statistics = frameStatistics(of: reduced)
+            samples.append(makeSample(time: time, statistics: statistics, previousLuma: previous))
+            previous = statistics.luma
             await onSample()
         }
 
@@ -367,62 +449,127 @@ public struct AVFoundationBackend: MediaBackend {
 
 // MARK: - Pixel maths
 
-/// Redraws a frame as 8-bit grey at the analysis size. Scaling and colour
-/// conversion both happen inside Core Graphics, so this stays cheap.
-func grayscaleBytes(from image: CGImage, width: Int, height: Int) -> [UInt8]? {
-    let count = width * height
-    guard count > 0 else { return nil }
+/// What the detector knows about one frame, before it becomes a sample.
+struct FrameStatistics {
+    var meanLuma: Double
+    var stdDevLuma: Double
+    var blueChroma: Double
+    /// The reduced frame's luma, kept so the next frame can be compared to it.
+    var luma: [UInt8]
+}
 
-    let buffer = UnsafeMutableRawPointer.allocate(byteCount: count, alignment: 8)
-    defer { buffer.deallocate() }
-    _ = buffer.initializeMemory(as: UInt8.self, repeating: 0, count: count)
-
-    guard let context = CGContext(
-        data: buffer,
+private func makeRGBXContext(width: Int, height: Int) -> CGContext? {
+    guard width > 0, height > 0 else { return nil }
+    return CGContext(
+        data: nil,
         width: width,
         height: height,
         bitsPerComponent: 8,
-        bytesPerRow: width,
-        space: CGColorSpaceCreateDeviceGray(),
-        bitmapInfo: CGImageAlphaInfo.none.rawValue
-    ) else { return nil }
+        bytesPerRow: width * 4,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+    )
+}
 
-    context.interpolationQuality = .low
-    context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+/// Redraws a frame in colour at the analysis size, four bytes a pixel (red,
+/// green, blue, unused). Every frame the detector looks at, from either pass,
+/// is reduced here and nowhere else.
+///
+/// A frame much larger than the target is first brought to twice its size
+/// with smoothing, so reducing a full-size frame averages the picture the
+/// way the coarse pass's already-scaled frames do, instead of skipping pixels.
+func reducedPixels(from image: CGImage, width: Int, height: Int) -> [UInt8]? {
+    var source = image
+    let middleWidth = width * 2
+    let middleHeight = height * 2
+    if image.width > middleWidth || image.height > middleHeight,
+       let middle = makeRGBXContext(width: middleWidth, height: middleHeight) {
+        middle.interpolationQuality = .high
+        middle.draw(image, in: CGRect(x: 0, y: 0, width: middleWidth, height: middleHeight))
+        if let smaller = middle.makeImage() {
+            source = smaller
+        }
+    }
 
-    let typed = buffer.bindMemory(to: UInt8.self, capacity: count)
+    guard let context = makeRGBXContext(width: width, height: height) else { return nil }
+    context.interpolationQuality = .high
+    context.draw(source, in: CGRect(x: 0, y: 0, width: width, height: height))
+    guard let data = context.data else { return nil }
+
+    let count = width * height * 4
+    let typed = data.bindMemory(to: UInt8.self, capacity: count)
     return Array(UnsafeBufferPointer(start: typed, count: count))
 }
 
-/// Reduces a decoded frame's luma plane to the analysis size, averaging a
-/// 3x3 grid of points per cell so the result behaves like the scaled-down
-/// frames the coarse pass works from.
-func lumaBytes(from pixelBuffer: CVPixelBuffer, width: Int, height: Int) -> [UInt8]? {
+/// The same reduction for a decoded frame in 32-bit BGRA.
+func reducedPixels(from pixelBuffer: CVPixelBuffer, width: Int, height: Int) -> [UInt8]? {
     CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
     defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 
-    guard let base = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) else { return nil }
-    let sourceWidth = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
-    let sourceHeight = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
-    let rowBytes = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
-    guard sourceWidth > 0, sourceHeight > 0, width > 0, height > 0 else { return nil }
+    guard CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA,
+          let base = CVPixelBufferGetBaseAddress(pixelBuffer)
+    else { return nil }
+    let sourceWidth = CVPixelBufferGetWidth(pixelBuffer)
+    let sourceHeight = CVPixelBufferGetHeight(pixelBuffer)
+    guard sourceWidth > 0, sourceHeight > 0 else { return nil }
 
-    let pixels = base.assumingMemoryBound(to: UInt8.self)
-    var result = [UInt8](repeating: 0, count: width * height)
-    for y in 0..<height {
-        for x in 0..<width {
-            var total = 0
-            for subY in 0..<3 {
-                let sourceY = min(sourceHeight - 1, ((y * 3 + subY) * sourceHeight) / (height * 3))
-                for subX in 0..<3 {
-                    let sourceX = min(sourceWidth - 1, ((x * 3 + subX) * sourceWidth) / (width * 3))
-                    total += Int(pixels[sourceY * rowBytes + sourceX])
-                }
-            }
-            result[y * width + x] = UInt8(total / 9)
-        }
+    // Made and used while the buffer is locked: the image may share its memory.
+    let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+    guard let context = CGContext(
+        data: base,
+        width: sourceWidth,
+        height: sourceHeight,
+        bitsPerComponent: 8,
+        bytesPerRow: CVPixelBufferGetBytesPerRow(pixelBuffer),
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: bitmapInfo
+    ), let image = context.makeImage() else { return nil }
+    return reducedPixels(from: image, width: width, height: height)
+}
+
+/// Brightness, texture and blueness of a reduced frame, from the colour
+/// picture, plus its grey version for comparing against the next frame.
+func frameStatistics(of pixels: [UInt8]) -> FrameStatistics {
+    let count = pixels.count / 4
+    guard count > 0 else {
+        return FrameStatistics(meanLuma: 0, stdDevLuma: 0, blueChroma: 0, luma: [])
     }
-    return result
+
+    var luma = [UInt8](repeating: 0, count: count)
+    var blueMinusLuma = 0.0
+    for index in 0..<count {
+        let red = Double(pixels[index * 4])
+        let green = Double(pixels[index * 4 + 1])
+        let blue = Double(pixels[index * 4 + 2])
+        let grey = 0.299 * red + 0.587 * green + 0.114 * blue
+        luma[index] = UInt8(min(255.0, max(0.0, grey.rounded())))
+        blueMinusLuma += blue - grey
+    }
+
+    let spread = lumaStatistics(luma)
+    return FrameStatistics(
+        meanLuma: spread.mean,
+        stdDevLuma: spread.stdDev,
+        blueChroma: blueMinusLuma / (Double(count) * 255.0),
+        luma: luma
+    )
+}
+
+/// The one definition of a sample's numbers, shared by both passes. The
+/// change from the previous frame is the mean absolute luma difference; the
+/// first frame of a window has nothing before it and reads zero.
+func makeSample(time: Double, statistics: FrameStatistics, previousLuma: [UInt8]?) -> FrameSample {
+    var delta = 0.0
+    if let previousLuma {
+        delta = meanAbsoluteDifference(previousLuma, statistics.luma)
+    }
+    return FrameSample(
+        time: time,
+        meanLuma: statistics.meanLuma,
+        stdDevLuma: statistics.stdDevLuma,
+        temporalDelta: delta,
+        blueChroma: statistics.blueChroma
+    )
 }
 
 func lumaStatistics(_ bytes: [UInt8]) -> (mean: Double, stdDev: Double) {

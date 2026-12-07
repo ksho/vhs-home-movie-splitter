@@ -30,6 +30,14 @@ public struct DetectionSettings: Codable, Equatable, Sendable {
     /// A backwards clock jump, or a forward jump exceeding elapsed footage by
     /// more than this many minutes, is suggested as a boundary.
     public var clockJumpToleranceMinutes: Int
+    /// Mean blue-minus-luma above which a flat, still frame is a blue screen.
+    /// Well above a clear sky or a blue wall, well below a signal-less blue.
+    public var blueChromaThreshold: Double
+    /// A blue screen must be still: frame-to-frame change at or below this.
+    public var flatColorDeltaCeiling: Double
+    /// Audio at or above this level (RMS, 0...1) is sound, not silence. About
+    /// -40 dBFS: above the hiss of a quiet room, below speech.
+    public var silenceLevelThreshold: Double
 
     public static let `default` = DetectionSettings(
         blackLumaThreshold: 0.12,
@@ -40,7 +48,10 @@ public struct DetectionSettings: Codable, Equatable, Sendable {
         suggestGapDuration: 0.75,
         minSegmentDuration: 20.0,
         boundaryMargin: 0.5,
-        clockJumpToleranceMinutes: 5
+        clockJumpToleranceMinutes: 5,
+        blueChromaThreshold: 0.45,
+        flatColorDeltaCeiling: 0.03,
+        silenceLevelThreshold: 0.01
     )
 
     public init(
@@ -52,7 +63,10 @@ public struct DetectionSettings: Codable, Equatable, Sendable {
         suggestGapDuration: Double,
         minSegmentDuration: Double,
         boundaryMargin: Double,
-        clockJumpToleranceMinutes: Int
+        clockJumpToleranceMinutes: Int,
+        blueChromaThreshold: Double = 0.45,
+        flatColorDeltaCeiling: Double = 0.03,
+        silenceLevelThreshold: Double = 0.01
     ) {
         self.blackLumaThreshold = blackLumaThreshold
         self.blackStdDevCeiling = blackStdDevCeiling
@@ -63,7 +77,21 @@ public struct DetectionSettings: Codable, Equatable, Sendable {
         self.minSegmentDuration = minSegmentDuration
         self.boundaryMargin = boundaryMargin
         self.clockJumpToleranceMinutes = clockJumpToleranceMinutes
+        self.blueChromaThreshold = blueChromaThreshold
+        self.flatColorDeltaCeiling = flatColorDeltaCeiling
+        self.silenceLevelThreshold = silenceLevelThreshold
     }
+}
+
+/// What the audio said while a blank stretch lasted.
+public enum AudioVerdict: String, Codable, Sendable {
+    /// Every reading in the stretch was under the silence threshold.
+    case silent
+    /// Some reading in the stretch was at or above it.
+    case sound
+    /// No reading, or a missing one: no audio track, or audio that could not
+    /// be decoded. Never taken to mean silence.
+    case unknown
 }
 
 /// A stretch of non-content between two recordings.
@@ -71,21 +99,51 @@ public struct Gap: Codable, Equatable, Sendable {
     public var start: Double
     public var end: Double
     public var kind: FrameClass
+    /// What the audio did during the stretch. Only black needs it to decide
+    /// whether the stretch is cut automatically.
+    public var audio: AudioVerdict
 
-    public init(start: Double, end: Double, kind: FrameClass) {
+    public init(start: Double, end: Double, kind: FrameClass, audio: AudioVerdict = .unknown) {
         self.start = start
         self.end = end
         self.kind = kind
+        self.audio = audio
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case start, end, kind, audio
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        start = try container.decode(Double.self, forKey: .start)
+        end = try container.decode(Double.self, forKey: .end)
+        kind = try container.decode(FrameClass.self, forKey: .kind)
+        audio = try container.decodeIfPresent(AudioVerdict.self, forKey: .audio) ?? .unknown
     }
 
     public var duration: Double { end - start }
     public var midpoint: Double { (start + end) / 2 }
-    public var reason: BoundaryReason { kind == .noise ? .noiseGap : .blackGap }
+    public var reason: BoundaryReason {
+        switch kind {
+        case .noise: return .noiseGap
+        case .flatColor: return .blueGap
+        case .black, .content: return .blackGap
+        }
+    }
 }
 
 public enum GapDetector {
 
     public static func classify(_ sample: FrameSample, settings: DetectionSettings) -> FrameClass {
+        // Checked before black: a saturated blue is dark in luma, so it would
+        // otherwise pass for black. Black itself has no blue chroma, and a
+        // bright flat wall has none either, so neither is taken for this.
+        if sample.blueChroma >= settings.blueChromaThreshold,
+           sample.stdDevLuma <= settings.blackStdDevCeiling,
+           sample.temporalDelta <= settings.flatColorDeltaCeiling {
+            return .flatColor
+        }
         if sample.meanLuma <= settings.blackLumaThreshold,
            sample.stdDevLuma <= settings.blackStdDevCeiling {
             return .black
@@ -157,6 +215,7 @@ public enum GapDetector {
         var gaps: [Gap] = []
         var runStart: Int?
         var sawNoise = false
+        var flatCount = 0
 
         /// `reachesNext` is false when the run stops because the samples stop
         /// or the picture of the next sample is unknown, not because picture
@@ -164,7 +223,10 @@ public enum GapDetector {
         func closeRun(endingBefore index: Int, reachesNext: Bool) {
             guard let first = runStart else { return }
             runStart = nil
-            defer { sawNoise = false }
+            defer {
+                sawNoise = false
+                flatCount = 0
+            }
             // A run's span reaches to the next sample, since the gap persisted
             // through the interval that sample terminates.
             let start = first == 0 ? 0.0 : samples[first].time
@@ -175,7 +237,20 @@ public enum GapDetector {
                 end = max(end, duration)
             }
             guard end - start >= threshold else { return }
-            gaps.append(Gap(start: start, end: end, kind: sawNoise ? .noise : .black))
+
+            // Snow anywhere in the run makes it snow. Blue needs most of the
+            // run: one blue frame in a dark stretch is not a blue screen.
+            let runLength = index - first
+            let kind: FrameClass
+            if sawNoise {
+                kind = .noise
+            } else if flatCount * 2 > runLength {
+                kind = .flatColor
+            } else {
+                kind = .black
+            }
+            let verdict = audioVerdict(for: samples[first..<index], settings: settings)
+            gaps.append(Gap(start: start, end: end, kind: kind, audio: verdict))
         }
 
         for (index, sample) in samples.enumerated() {
@@ -188,11 +263,46 @@ public enum GapDetector {
             } else {
                 if runStart == nil { runStart = index }
                 if cls == .noise { sawNoise = true }
+                if cls == .flatColor { flatCount += 1 }
             }
         }
         closeRun(endingBefore: samples.count, reachesNext: false)
 
         return gaps
+    }
+
+    /// Whether the audio was silent for the whole of a blank run.
+    ///
+    /// The first and last readings of a run are left out when there are
+    /// three or more: their windows reach across the edge of the run into
+    /// the recording beside it. A missing reading anywhere makes the answer
+    /// unknown, never silent.
+    static func audioVerdict(for run: ArraySlice<FrameSample>, settings: DetectionSettings) -> AudioVerdict {
+        var inside = run
+        if inside.count >= 3 {
+            inside = inside.dropFirst().dropLast()
+        }
+        guard !inside.isEmpty else { return .unknown }
+
+        var loudest = 0.0
+        for sample in inside {
+            guard let level = sample.audioLevel else { return .unknown }
+            loudest = max(loudest, level)
+        }
+        return loudest < settings.silenceLevelThreshold ? .silent : .sound
+    }
+
+    /// Whether a gap is cut without anyone asking. Snow and a blue screen are
+    /// unmistakable. Black alone is not: a lens cap or a dark room is black
+    /// too, so it counts only together with silent audio. Everything else is
+    /// left as a suggestion for a person to decide.
+    public static func isAutomaticCut(_ gap: Gap, settings: DetectionSettings) -> Bool {
+        guard gap.duration >= settings.minGapDuration else { return false }
+        switch gap.kind {
+        case .noise, .flatColor: return true
+        case .black: return gap.audio == .silent
+        case .content: return false
+        }
     }
 
     /// Splits a tape at its gaps and at any accepted suggestions.
@@ -266,8 +376,11 @@ public enum GapDetector {
         clockBoundaries: [Double] = [],
         settings: DetectionSettings = .default
     ) -> [Segment] {
-        partition(
-            gaps: findGaps(in: samples, settings: settings, duration: duration),
+        let automatic = findGaps(in: samples, settings: settings, duration: duration).filter {
+            isAutomaticCut($0, settings: settings)
+        }
+        return partition(
+            gaps: automatic,
             duration: duration,
             acceptedCuts: clockBoundaries.map { SuggestedCut(time: $0, reason: .clockJump) },
             settings: settings

@@ -11,11 +11,26 @@ final class GapDetectorTests: XCTestCase {
         static let content = (mean: 0.40, stdDev: 0.15, delta: 0.05)
         static let black = (mean: 0.03, stdDev: 0.01, delta: 0.005)
         static let snow = (mean: 0.50, stdDev: 0.35, delta: 0.40)
+        /// A solid blue screen is dark in luma, which is why it must not be
+        /// mistaken for black.
+        static let blueScreen = (mean: 0.11, stdDev: 0.01, delta: 0.005)
+        /// A white wall: flat and still like black, but bright and colourless.
+        static let whiteWall = (mean: 0.92, stdDev: 0.01, delta: 0.005)
+    }
+
+    /// Audio levels as the backend would report them: well under and well
+    /// over the silence threshold.
+    private enum Audio {
+        static let silent = 0.0
+        static let loud = 0.2
     }
 
     private struct Run {
         var look: (mean: Double, stdDev: Double, delta: Double)
         var seconds: Double
+        var blueChroma: Double = 0
+        /// Nil is no reading at all, as for a file without an audio track.
+        var audio: Double?
     }
 
     private func tape(_ runs: [Run], sampleRate: Double = 2.0) -> (samples: [FrameSample], duration: Double) {
@@ -30,7 +45,9 @@ final class GapDetectorTests: XCTestCase {
                         time: time,
                         meanLuma: run.look.mean,
                         stdDevLuma: run.look.stdDev,
-                        temporalDelta: run.look.delta
+                        temporalDelta: run.look.delta,
+                        blueChroma: run.blueChroma,
+                        audioLevel: run.audio
                     )
                 )
                 time += interval
@@ -150,7 +167,7 @@ final class GapDetectorTests: XCTestCase {
     func testSplitsIntoTwoSegments() {
         let (samples, duration) = tape([
             Run(look: Look.content, seconds: 60),
-            Run(look: Look.black, seconds: 3),
+            Run(look: Look.black, seconds: 3, audio: Audio.silent),
             Run(look: Look.content, seconds: 60),
         ])
         let segments = GapDetector.segments(from: samples, duration: duration, settings: .default)
@@ -168,7 +185,7 @@ final class GapDetectorTests: XCTestCase {
     func testGapContentIsExcludedFromBothSegments() {
         let (samples, duration) = tape([
             Run(look: Look.content, seconds: 60),
-            Run(look: Look.black, seconds: 4),
+            Run(look: Look.black, seconds: 4, audio: Audio.silent),
             Run(look: Look.content, seconds: 60),
         ])
         let segments = GapDetector.segments(from: samples, duration: duration, settings: .default)
@@ -269,7 +286,7 @@ final class GapDetectorTests: XCTestCase {
     func testMultipleGapsProduceMultipleSegments() {
         let (samples, duration) = tape([
             Run(look: Look.content, seconds: 45),
-            Run(look: Look.black, seconds: 3),
+            Run(look: Look.black, seconds: 3, audio: Audio.silent),
             Run(look: Look.content, seconds: 45),
             Run(look: Look.snow, seconds: 4),
             Run(look: Look.content, seconds: 45),
@@ -283,9 +300,9 @@ final class GapDetectorTests: XCTestCase {
 
     func testLeadingAndTrailingBlackAreTrimmed() {
         let (samples, duration) = tape([
-            Run(look: Look.black, seconds: 5),
+            Run(look: Look.black, seconds: 5, audio: Audio.silent),
             Run(look: Look.content, seconds: 60),
-            Run(look: Look.black, seconds: 5),
+            Run(look: Look.black, seconds: 5, audio: Audio.silent),
         ])
         let segments = GapDetector.segments(from: samples, duration: duration, settings: .default)
         XCTAssertEqual(segments.count, 1)
@@ -320,7 +337,7 @@ final class GapDetectorTests: XCTestCase {
         // already describes, not a second boundary.
         let (samples, duration) = tape([
             Run(look: Look.content, seconds: 60),
-            Run(look: Look.black, seconds: 4),
+            Run(look: Look.black, seconds: 4, audio: Audio.silent),
             Run(look: Look.content, seconds: 60),
         ])
         let segments = GapDetector.segments(
@@ -343,12 +360,192 @@ final class GapDetectorTests: XCTestCase {
         XCTAssertEqual(segments.count, 1)
     }
 
+    // MARK: - Blue screen
+
+    func testSolidBlueIsFlatColourNotBlack() {
+        let sample = FrameSample(
+            time: 0,
+            meanLuma: Look.blueScreen.mean,
+            stdDevLuma: Look.blueScreen.stdDev,
+            temporalDelta: Look.blueScreen.delta,
+            blueChroma: 0.8
+        )
+        XCTAssertEqual(GapDetector.classify(sample, settings: .default), .flatColor)
+    }
+
+    func testBrightFlatWallIsNotBlank() {
+        let sample = FrameSample(
+            time: 0,
+            meanLuma: Look.whiteWall.mean,
+            stdDevLuma: Look.whiteWall.stdDev,
+            temporalDelta: Look.whiteWall.delta,
+            blueChroma: 0
+        )
+        XCTAssertEqual(GapDetector.classify(sample, settings: .default), .content)
+    }
+
+    func testBluishPictureIsNotABlueScreen() {
+        // Strong blue chroma with detail, or with motion, is a sky or a pool.
+        let detailed = FrameSample(time: 0, meanLuma: 0.4, stdDevLuma: 0.15, temporalDelta: 0.02, blueChroma: 0.8)
+        let moving = FrameSample(time: 0, meanLuma: 0.4, stdDevLuma: 0.01, temporalDelta: 0.15, blueChroma: 0.8)
+        XCTAssertEqual(GapDetector.classify(detailed, settings: .default), .content)
+        XCTAssertEqual(GapDetector.classify(moving, settings: .default), .content)
+    }
+
+    func testBlueStretchIsAFlatColourGapAndAnAutomaticCut() throws {
+        let (samples, duration) = tape([
+            Run(look: Look.content, seconds: 40),
+            Run(look: Look.blueScreen, seconds: 3, blueChroma: 0.8),
+            Run(look: Look.content, seconds: 40),
+        ])
+        let gaps = GapDetector.findGaps(in: samples, settings: .default, duration: duration)
+        XCTAssertEqual(gaps.count, 1)
+        XCTAssertEqual(gaps.first?.kind, .flatColor)
+        XCTAssertEqual(gaps.first?.reason, .blueGap)
+        // The audio is not consulted for blue.
+        XCTAssertEqual(gaps.first?.audio, .unknown)
+        let gap = try XCTUnwrap(gaps.first)
+        XCTAssertTrue(GapDetector.isAutomaticCut(gap, settings: .default))
+        XCTAssertEqual(GapDetector.segments(from: samples, duration: duration).count, 2)
+    }
+
+    func testOneBlueFrameInADarkStretchLeavesItBlack() {
+        var samples = tape([
+            Run(look: Look.content, seconds: 20),
+            Run(look: Look.black, seconds: 3, audio: Audio.silent),
+            Run(look: Look.content, seconds: 20),
+        ]).samples
+        let middle = samples.firstIndex { $0.time >= 21.5 } ?? 0
+        samples[middle].blueChroma = 0.8
+        samples[middle].meanLuma = Look.blueScreen.mean
+        let gaps = GapDetector.findGaps(in: samples, settings: .default)
+        XCTAssertEqual(gaps.count, 1)
+        XCTAssertEqual(gaps.first?.kind, .black)
+    }
+
+    // MARK: - Audio and the automatic-cut rule
+
+    private func onlyGap(_ runs: [Run]) throws -> Gap {
+        let (samples, duration) = tape(runs)
+        let gaps = GapDetector.findGaps(in: samples, settings: .default, duration: duration)
+        XCTAssertEqual(gaps.count, 1)
+        return try XCTUnwrap(gaps.first)
+    }
+
+    func testBlackWithSilentAudioIsAnAutomaticCut() throws {
+        let gap = try onlyGap([
+            Run(look: Look.content, seconds: 40, audio: Audio.loud),
+            Run(look: Look.black, seconds: 3, audio: Audio.silent),
+            Run(look: Look.content, seconds: 40, audio: Audio.loud),
+        ])
+        XCTAssertEqual(gap.kind, .black)
+        XCTAssertEqual(gap.audio, .silent)
+        XCTAssertTrue(GapDetector.isAutomaticCut(gap, settings: .default))
+    }
+
+    func testBlackWithSoundIsOnlyASuggestion() throws {
+        let runs = [
+            Run(look: Look.content, seconds: 40, audio: Audio.loud),
+            Run(look: Look.black, seconds: 3, audio: Audio.loud),
+            Run(look: Look.content, seconds: 40, audio: Audio.loud),
+        ]
+        let gap = try onlyGap(runs)
+        XCTAssertEqual(gap.audio, .sound)
+        XCTAssertFalse(GapDetector.isAutomaticCut(gap, settings: .default))
+
+        // No file boundary is made from it.
+        let (samples, duration) = tape(runs)
+        XCTAssertEqual(GapDetector.segments(from: samples, duration: duration).count, 1)
+    }
+
+    func testBlackWithNoAudioReadingIsOnlyASuggestion() throws {
+        let gap = try onlyGap([
+            Run(look: Look.content, seconds: 40),
+            Run(look: Look.black, seconds: 3),
+            Run(look: Look.content, seconds: 40),
+        ])
+        XCTAssertEqual(gap.audio, .unknown)
+        XCTAssertFalse(GapDetector.isAutomaticCut(gap, settings: .default))
+    }
+
+    func testSnowIsAnAutomaticCutWhateverTheAudio() throws {
+        let gap = try onlyGap([
+            Run(look: Look.content, seconds: 40, audio: Audio.loud),
+            Run(look: Look.snow, seconds: 3, audio: Audio.loud),
+            Run(look: Look.content, seconds: 40, audio: Audio.loud),
+        ])
+        XCTAssertEqual(gap.kind, .noise)
+        XCTAssertEqual(gap.audio, .sound)
+        XCTAssertTrue(GapDetector.isAutomaticCut(gap, settings: .default))
+    }
+
+    func testSnowShorterThanTheAutomaticDurationIsOnlyASuggestion() {
+        let gap = Gap(start: 10, end: 11, kind: .noise)
+        XCTAssertFalse(GapDetector.isAutomaticCut(gap, settings: .default))
+    }
+
+    func testOneMissingAudioReadingMakesTheVerdictUnknown() throws {
+        var samples = tape([
+            Run(look: Look.content, seconds: 20),
+            Run(look: Look.black, seconds: 4, audio: Audio.silent),
+            Run(look: Look.content, seconds: 20),
+        ]).samples
+        let inside = samples.firstIndex { $0.time >= 22.0 } ?? 0
+        samples[inside].audioLevel = nil
+        let gaps = GapDetector.findGaps(in: samples, settings: .default)
+        XCTAssertEqual(gaps.first?.audio, .unknown)
+    }
+
+    func testOneLoudReadingInsideTheBlackMakesItSound() throws {
+        var samples = tape([
+            Run(look: Look.content, seconds: 20),
+            Run(look: Look.black, seconds: 4, audio: Audio.silent),
+            Run(look: Look.content, seconds: 20),
+        ]).samples
+        let inside = samples.firstIndex { $0.time >= 22.0 } ?? 0
+        samples[inside].audioLevel = Audio.loud
+        let gaps = GapDetector.findGaps(in: samples, settings: .default)
+        XCTAssertEqual(gaps.first?.audio, .sound)
+    }
+
+    func testSoundSpillingIntoTheEdgesOfABlackRunDoesNotSpoilSilence() throws {
+        // The first and last readings of a run are windows that reach across
+        // the edge into the recording beside it.
+        var samples = tape([
+            Run(look: Look.content, seconds: 20),
+            Run(look: Look.black, seconds: 4, audio: Audio.silent),
+            Run(look: Look.content, seconds: 20),
+        ]).samples
+        let first = samples.firstIndex { $0.time >= 20.0 } ?? 0
+        let last = samples.lastIndex { $0.time < 24.0 } ?? 0
+        samples[first].audioLevel = Audio.loud
+        samples[last].audioLevel = Audio.loud
+        let gaps = GapDetector.findGaps(in: samples, settings: .default)
+        XCTAssertEqual(gaps.first?.audio, .silent)
+    }
+
+    func testAGapWrittenBeforeAudioWasRecordedStillDecodes() throws {
+        let old = Data(#"{"start":1,"end":5,"kind":"black"}"#.utf8)
+        let gap = try JSONDecoder().decode(Gap.self, from: old)
+        XCTAssertEqual(gap.audio, .unknown)
+
+        let round = try JSONDecoder().decode(Gap.self, from: JSONEncoder().encode(
+            Gap(start: 1, end: 5, kind: .flatColor, audio: .silent)
+        ))
+        XCTAssertEqual(round, Gap(start: 1, end: 5, kind: .flatColor, audio: .silent))
+    }
+
+    func testSamplesWrittenBeforeChromaAndAudioAreRefused() {
+        let old = Data(#"{"time":0,"meanLuma":0.4,"stdDevLuma":0.1,"temporalDelta":0.05}"#.utf8)
+        XCTAssertThrowsError(try JSONDecoder().decode(FrameSample.self, from: old))
+    }
+
     // MARK: - Settings
 
     func testLoweringMinimumGapFindsMoreBoundaries() {
         let (samples, duration) = tape([
             Run(look: Look.content, seconds: 60),
-            Run(look: Look.black, seconds: 1),
+            Run(look: Look.black, seconds: 1, audio: Audio.silent),
             Run(look: Look.content, seconds: 60),
         ])
 

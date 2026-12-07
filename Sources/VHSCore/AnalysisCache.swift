@@ -11,7 +11,7 @@ public struct AnalysisCache: Sendable {
 
     /// Bumped whenever the shape or meaning of a stored entry changes, so an
     /// entry written by an older build is ignored rather than misread.
-    public static let currentFormatVersion = 2
+    public static let currentFormatVersion = 3
 
     /// The decoded frame samples. Expensive to make, and independent of
     /// everything about reading dates.

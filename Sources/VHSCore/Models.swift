@@ -14,12 +14,29 @@ public struct FrameSample: Codable, Equatable, Sendable {
     /// Mean absolute luma difference against the previous sample, normalised 0...1.
     /// A still black gap is near zero; static is very high.
     public var temporalDelta: Double
+    /// Mean of blue minus luma over the frame, normalised to -1...1, taken
+    /// from the colour picture before it is reduced to grey. Zero for grey
+    /// and black; a solid blue screen is far above zero.
+    public var blueChroma: Double
+    /// Root-mean-square audio level in the window around this sample,
+    /// normalised 0...1. Nil when there is no reading: the file has no audio
+    /// track, or the audio could not be decoded.
+    public var audioLevel: Double?
 
-    public init(time: Double, meanLuma: Double, stdDevLuma: Double, temporalDelta: Double) {
+    public init(
+        time: Double,
+        meanLuma: Double,
+        stdDevLuma: Double,
+        temporalDelta: Double,
+        blueChroma: Double = 0,
+        audioLevel: Double? = nil
+    ) {
         self.time = time
         self.meanLuma = meanLuma
         self.stdDevLuma = stdDevLuma
         self.temporalDelta = temporalDelta
+        self.blueChroma = blueChroma
+        self.audioLevel = audioLevel
     }
 }
 
@@ -29,8 +46,11 @@ public enum FrameClass: String, Codable, Sendable {
     case content
     /// Dark and still — a cut to black between recordings.
     case black
-    /// Analog snow, blue screen, or unrecorded tape.
+    /// Analog snow or unrecorded tape.
     case noise
+    /// A flat, still, strongly blue screen: the "no signal" picture some
+    /// players show between recordings.
+    case flatColor
 }
 
 /// A timestamp burned into the picture by the camcorder.
@@ -221,12 +241,15 @@ public struct DatedStamp: Codable, Equatable, Sendable {
 public enum BoundaryReason: String, Codable, Sendable {
     case blackGap
     case noiseGap
+    case blueGap
     /// The burned-in clock jumped backwards, or forwards by more than the
     /// elapsed footage can explain. Catches back-to-back recordings with no
     /// visual gap at all.
     case clockJump
     case startOfTape
     case endOfTape
+    /// A person placed this cut during review.
+    case userCut
 }
 
 /// A place the tape *might* divide, left for a person to decide.
@@ -264,6 +287,9 @@ public struct Segment: Codable, Equatable, Identifiable, Sendable {
     /// Shorter than the short-clip threshold. Still exported by default; the
     /// flag only asks for a second look.
     public var isShort: Bool
+    /// A name typed in during review. It belongs to the segment, so it stays
+    /// put when other cuts change and positions renumber.
+    public var name: String?
 
     public init(
         id: UUID = UUID(),
@@ -273,7 +299,8 @@ public struct Segment: Codable, Equatable, Identifiable, Sendable {
         endReason: BoundaryReason,
         date: DatedStamp? = nil,
         isEnabled: Bool = true,
-        isShort: Bool = false
+        isShort: Bool = false,
+        name: String? = nil
     ) {
         self.id = id
         self.start = start
@@ -283,6 +310,7 @@ public struct Segment: Codable, Equatable, Identifiable, Sendable {
         self.date = date
         self.isEnabled = isEnabled
         self.isShort = isShort
+        self.name = name
     }
 
     public var duration: Double { end - start }

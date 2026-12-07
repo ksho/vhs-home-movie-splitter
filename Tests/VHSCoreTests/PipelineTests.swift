@@ -96,10 +96,13 @@ final class PipelineTests: XCTestCase {
 
     // MARK: - Gaps
 
-    func testFourSecondGapIsOneAutomaticCut() async throws {
-        let backend = FakeMediaBackend(duration: 120, stretches: [
-            FakeMediaBackend.Stretch(60, 64, .black),
-        ])
+    func testFourSecondSilentBlackGapIsOneAutomaticCut() async throws {
+        // Black is cut automatically only together with silent audio.
+        let backend = FakeMediaBackend(
+            duration: 120,
+            stretches: [FakeMediaBackend.Stretch(60, 64, .black)],
+            hasAudio: true
+        )
         let analysis = try await analyse(backend)
 
         XCTAssertEqual(analysis.segments.count, 2)
@@ -111,9 +114,12 @@ final class PipelineTests: XCTestCase {
     }
 
     func testOneSecondGapIsOneSuggestedCut() async throws {
-        let backend = FakeMediaBackend(duration: 120, stretches: [
-            FakeMediaBackend.Stretch(60, 61, .black),
-        ])
+        // Silent audio, so the only thing against a cut is the length.
+        let backend = FakeMediaBackend(
+            duration: 120,
+            stretches: [FakeMediaBackend.Stretch(60, 61, .black)],
+            hasAudio: true
+        )
         let analysis = try await analyse(backend)
 
         XCTAssertEqual(analysis.segments.count, 1)
@@ -121,7 +127,81 @@ final class PipelineTests: XCTestCase {
         let cut = try XCTUnwrap(analysis.suggestedCuts.first)
         XCTAssertEqual(cut.reason, .blackGap)
         XCTAssertEqual(cut.time, 60.5, accuracy: 0.2)
-        XCTAssertFalse(cut.detail.isEmpty)
+        XCTAssertTrue(cut.detail.contains("at least"), cut.detail)
+        XCTAssertTrue(analysis.ledger.check().isClean)
+    }
+
+    func testBlackGapWithSoundIsOneSuggestedCut() async throws {
+        // Three seconds of black with the audio carrying on: a dark scene or
+        // a lens cap, not a boundary.
+        let backend = FakeMediaBackend(
+            duration: 120,
+            stretches: [FakeMediaBackend.Stretch(60, 63, .black, loud: true)],
+            hasAudio: true
+        )
+        let analysis = try await analyse(backend)
+
+        XCTAssertEqual(analysis.segments.count, 1)
+        XCTAssertEqual(analysis.suggestedCuts.count, 1)
+        let cut = try XCTUnwrap(analysis.suggestedCuts.first)
+        XCTAssertEqual(cut.reason, .blackGap)
+        XCTAssertTrue(cut.detail.contains("sound"), cut.detail)
+        XCTAssertEqual(analysis.gaps.first?.audio, .sound)
+        XCTAssertTrue(analysis.ledger.check().isClean)
+    }
+
+    func testBlackGapWithSilenceIsOneAutomaticCut() async throws {
+        let backend = FakeMediaBackend(
+            duration: 120,
+            stretches: [FakeMediaBackend.Stretch(60, 63, .black, loud: false)],
+            hasAudio: true
+        )
+        let analysis = try await analyse(backend)
+
+        XCTAssertEqual(analysis.segments.count, 2)
+        XCTAssertTrue(analysis.suggestedCuts.isEmpty)
+        XCTAssertEqual(analysis.gaps.first?.audio, .silent)
+        XCTAssertTrue(analysis.ledger.check().isClean)
+    }
+
+    func testBlackGapOnATapeWithNoAudioTrackIsOneSuggestedCut() async throws {
+        let backend = FakeMediaBackend(duration: 120, stretches: [
+            FakeMediaBackend.Stretch(60, 64, .black),
+        ])
+        let analysis = try await analyse(backend)
+
+        XCTAssertEqual(analysis.segments.count, 1)
+        XCTAssertEqual(analysis.suggestedCuts.count, 1)
+        XCTAssertEqual(analysis.gaps.first?.audio, .unknown)
+        let cut = try XCTUnwrap(analysis.suggestedCuts.first)
+        XCTAssertTrue(cut.detail.contains("no audio"), cut.detail)
+        XCTAssertTrue(analysis.ledger.check().isClean)
+    }
+
+    func testSnowGapIsAnAutomaticCutWhateverTheAudio() async throws {
+        let backend = FakeMediaBackend(
+            duration: 120,
+            stretches: [FakeMediaBackend.Stretch(60, 63, .noise, loud: true)],
+            hasAudio: true
+        )
+        let analysis = try await analyse(backend)
+
+        XCTAssertEqual(analysis.segments.count, 2)
+        XCTAssertTrue(analysis.suggestedCuts.isEmpty)
+        XCTAssertEqual(analysis.segments[0].endReason, .noiseGap)
+    }
+
+    func testBlueGapIsAnAutomaticCutWithNoAudioTrack() async throws {
+        let backend = FakeMediaBackend(duration: 120, stretches: [
+            FakeMediaBackend.Stretch(60, 63, .flatColor),
+        ])
+        let analysis = try await analyse(backend)
+
+        XCTAssertEqual(analysis.segments.count, 2)
+        XCTAssertTrue(analysis.suggestedCuts.isEmpty)
+        XCTAssertEqual(analysis.gaps.first?.kind, .flatColor)
+        XCTAssertEqual(analysis.segments[0].endReason, .blueGap)
+        XCTAssertEqual(analysis.segments[1].startReason, .blueGap)
         XCTAssertTrue(analysis.ledger.check().isClean)
     }
 
@@ -168,9 +248,11 @@ final class PipelineTests: XCTestCase {
 
     func testRefinedEdgeMovesFromCoarseSampleToDenseEdge() async throws {
         // The coarse grid sees this gap as 60.5 to 64.5; the frames say 60.3 to 64.3.
-        let backend = FakeMediaBackend(duration: 120, stretches: [
-            FakeMediaBackend.Stretch(60.3, 64.3, .black),
-        ])
+        let backend = FakeMediaBackend(
+            duration: 120,
+            stretches: [FakeMediaBackend.Stretch(60.3, 64.3, .black)],
+            hasAudio: true
+        )
         let analysis = try await analyse(backend)
 
         let gap = try XCTUnwrap(analysis.gaps.first)
@@ -195,9 +277,11 @@ final class PipelineTests: XCTestCase {
     // MARK: - Ledger
 
     func testLedgerHoleIsReported() async throws {
-        let backend = FakeMediaBackend(duration: 120, stretches: [
-            FakeMediaBackend.Stretch(60, 64, .black),
-        ])
+        let backend = FakeMediaBackend(
+            duration: 120,
+            stretches: [FakeMediaBackend.Stretch(60, 64, .black)],
+            hasAudio: true
+        )
         var analysis = try await analyse(backend)
         XCTAssertTrue(analysis.ledger.check().isClean)
 

@@ -26,6 +26,8 @@ struct SyntheticTape {
         case snow
         /// Solid saturated blue.
         case blue
+        /// Flat, bright and colourless: a white wall.
+        case white
     }
 
     struct Stretch: Equatable {
@@ -74,6 +76,11 @@ struct SyntheticTape {
         /// light or dark cells, so a decoded frame can be identified from its
         /// pixels alone, whatever happened to its timestamps.
         var stampFrameNumbers = false
+        /// Side, in pixels, of the square cells snow is made of. At 1 snow is
+        /// independent per pixel, whose spread is gone once the frame is
+        /// reduced for analysis. Above 1 every cell is black or white, fresh
+        /// every frame, and the spread survives the reduction.
+        var snowCellSize = 1
         var container = Container.mp4
 
         init() {}
@@ -272,7 +279,14 @@ struct SyntheticTape {
                 var created: CVPixelBuffer?
                 CVPixelBufferPoolCreatePixelBuffer(nil, pool, &created)
                 guard let buffer = created else { throw Failure.writer("could not create a pixel buffer") }
-                fill(buffer, kind: frameKinds[frame], frame: frame, stamp: options.stampFrameNumbers, generator: &rng)
+                fill(
+                    buffer,
+                    kind: frameKinds[frame],
+                    frame: frame,
+                    stamp: options.stampFrameNumbers,
+                    snowCell: options.snowCellSize,
+                    generator: &rng
+                )
                 let time = CMTime(value: CMTimeValue(frame), timescale: CMTimeScale(options.framesPerSecond))
                 guard adaptor.append(buffer, withPresentationTime: time) else {
                     throw Failure.writer("appending frame \(frame) failed: \(String(describing: writer.error))")
@@ -408,6 +422,7 @@ struct SyntheticTape {
         kind: Kind,
         frame: Int,
         stamp: Bool,
+        snowCell: Int,
         generator: inout SeededGenerator
     ) {
         CVPixelBufferLockBaseAddress(buffer, [])
@@ -417,6 +432,18 @@ struct SyntheticTape {
         let height = CVPixelBufferGetHeight(buffer)
         let rowBytes = CVPixelBufferGetBytesPerRow(buffer)
         let pixels = base.assumingMemoryBound(to: UInt8.self)
+
+        // Block snow draws one value per cell up front, so the pixel loop
+        // below consumes the generator only for per-pixel snow.
+        let cell = max(1, snowCell)
+        let cellsAcross = (width + cell - 1) / cell
+        let cellsDown = (height + cell - 1) / cell
+        var cellValues: [UInt8] = []
+        if kind == .snow && cell > 1 {
+            for _ in 0..<(cellsAcross * cellsDown) {
+                cellValues.append(generator.next() >> 63 == 0 ? 0 : 255)
+            }
+        }
 
         for y in 0..<height {
             let row = pixels + y * rowBytes
@@ -445,7 +472,12 @@ struct SyntheticTape {
                     green = 16
                     red = 16
                 case .snow:
-                    let value = UInt8(truncatingIfNeeded: generator.next() >> 56)
+                    let value: UInt8
+                    if cell > 1 {
+                        value = cellValues[(y / cell) * cellsAcross + x / cell]
+                    } else {
+                        value = UInt8(truncatingIfNeeded: generator.next() >> 56)
+                    }
                     blue = value
                     green = value
                     red = value
@@ -453,6 +485,10 @@ struct SyntheticTape {
                     blue = 255
                     green = 0
                     red = 0
+                case .white:
+                    blue = 235
+                    green = 235
+                    red = 235
                 }
                 let offset = x * 4
                 row[offset] = blue

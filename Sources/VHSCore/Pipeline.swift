@@ -214,7 +214,7 @@ public struct SplitterPipeline: Sendable {
         var automaticGaps: [Gap] = []
         var suggestedCuts: [SuggestedCut] = []
         for gap in gaps {
-            if gap.duration >= settings.detection.minGapDuration {
+            if GapDetector.isAutomaticCut(gap, settings: settings.detection) {
                 automaticGaps.append(gap)
             } else {
                 suggestedCuts.append(suggestion(for: gap, settings: settings.detection))
@@ -320,17 +320,34 @@ public struct SplitterPipeline: Sendable {
             }
         }
 
-        return Gap(start: start, end: end, kind: gap.kind)
+        return Gap(start: start, end: end, kind: gap.kind, audio: gap.audio)
     }
 
     private func suggestion(for gap: Gap, settings: DetectionSettings) -> SuggestedCut {
-        let word = gap.kind == .noise ? "snow" : "black"
         let length = String(format: "%.1f", gap.duration)
         let needed = String(format: "%.1f", settings.minGapDuration)
+
+        let word: String
+        switch gap.kind {
+        case .noise: word = "snow"
+        case .flatColor: word = "blue screen"
+        case .black, .content: word = "black"
+        }
+
+        // Said in the order a person would check it: too short first, then
+        // what the audio did.
+        var why = "automatic cuts need at least \(needed)s"
+        if gap.duration >= settings.minGapDuration, gap.kind == .black {
+            switch gap.audio {
+            case .sound: why = "there is sound on the audio, so it may be a dark scene"
+            case .unknown: why = "no audio reading, so it may be a dark scene"
+            case .silent: why = "automatic cuts need at least \(needed)s"
+            }
+        }
         return SuggestedCut(
             time: gap.midpoint,
             reason: gap.reason,
-            detail: "\(length)s of \(word); automatic cuts need at least \(needed)s"
+            detail: "\(length)s of \(word); \(why)"
         )
     }
 
