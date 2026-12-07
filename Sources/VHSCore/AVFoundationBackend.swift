@@ -130,7 +130,81 @@ public struct AVFoundationBackend: MediaBackend {
             return all
         }
 
-        return collected.sorted { $0.time < $1.time }
+        var sorted = collected.sorted { $0.time < $1.time }
+        Self.backfillFirstDelta(&sorted)
+        return sorted
+    }
+
+    /// The first frame has nothing before it to differ from, so its delta is
+    /// zero — which would make snow at the very start read as picture. It
+    /// borrows its neighbour's instead.
+    static func backfillFirstDelta(_ samples: inout [FrameSample]) {
+        guard samples.count > 1 else { return }
+        samples[0].temporalDelta = samples[1].temporalDelta
+    }
+
+    // MARK: - Dense pass
+
+    public func denseSamples(
+        url: URL,
+        start: Double,
+        end: Double,
+        settings: SamplingSettings
+    ) async throws -> [FrameSample] {
+        let asset = AVURLAsset(url: url)
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else {
+            throw VHSError.noVideoTrack(url)
+        }
+        let duration = try await asset.load(.duration).seconds
+        let from = max(0, start)
+        let to = min(duration, end)
+        guard to > from else { return [] }
+
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(
+            track: track,
+            outputSettings: [
+                kCVPixelBufferPixelFormatTypeKey as String:
+                    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            ]
+        )
+        output.alwaysCopiesSampleData = false
+        guard reader.canAdd(output) else {
+            throw VHSError.unreadableAsset(url, "Cannot decode the video track frame by frame.")
+        }
+        reader.add(output)
+        reader.timeRange = CMTimeRange(
+            start: CMTime(seconds: from, preferredTimescale: 600),
+            end: CMTime(seconds: to, preferredTimescale: 600)
+        )
+        guard reader.startReading() else {
+            throw VHSError.unreadableAsset(url, reader.error?.localizedDescription ?? "Reader failed to start.")
+        }
+
+        var frames: [(time: Double, luma: [UInt8])] = []
+        while let buffer = output.copyNextSampleBuffer() {
+            guard let pixels = CMSampleBufferGetImageBuffer(buffer),
+                  let luma = lumaBytes(
+                      from: pixels,
+                      width: settings.analysisWidth,
+                      height: settings.analysisHeight
+                  )
+            else { continue }
+            frames.append((CMSampleBufferGetPresentationTimeStamp(buffer).seconds, luma))
+        }
+        frames.sort { $0.time < $1.time }
+
+        var samples: [FrameSample] = []
+        samples.reserveCapacity(frames.count)
+        for (index, frame) in frames.enumerated() {
+            let stats = lumaStatistics(frame.luma)
+            let delta = index > 0 ? meanAbsoluteDifference(frames[index - 1].luma, frame.luma) : 0
+            samples.append(
+                FrameSample(time: frame.time, meanLuma: stats.mean, stdDevLuma: stats.stdDev, temporalDelta: delta)
+            )
+        }
+        Self.backfillFirstDelta(&samples)
+        return samples
     }
 
     private static func sampleChunk(
@@ -256,8 +330,10 @@ public struct AVFoundationBackend: MediaBackend {
 
         let fileType: AVFileType = output.pathExtension.lowercased() == "mp4" ? .mp4 : .mov
 
+        // Never overwrite. The caller picks a free name; if one is taken
+        // anyway, failing is better than destroying someone's file.
         if FileManager.default.fileExists(atPath: output.path) {
-            try FileManager.default.removeItem(at: output)
+            throw VHSError.exportFailed("\(output.lastPathComponent) already exists.")
         }
 
         session.outputURL = output
@@ -316,6 +392,37 @@ func grayscaleBytes(from image: CGImage, width: Int, height: Int) -> [UInt8]? {
 
     let typed = buffer.bindMemory(to: UInt8.self, capacity: count)
     return Array(UnsafeBufferPointer(start: typed, count: count))
+}
+
+/// Reduces a decoded frame's luma plane to the analysis size, averaging a
+/// 3x3 grid of points per cell so the result behaves like the scaled-down
+/// frames the coarse pass works from.
+func lumaBytes(from pixelBuffer: CVPixelBuffer, width: Int, height: Int) -> [UInt8]? {
+    CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+    defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+
+    guard let base = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) else { return nil }
+    let sourceWidth = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
+    let sourceHeight = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
+    let rowBytes = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
+    guard sourceWidth > 0, sourceHeight > 0, width > 0, height > 0 else { return nil }
+
+    let pixels = base.assumingMemoryBound(to: UInt8.self)
+    var result = [UInt8](repeating: 0, count: width * height)
+    for y in 0..<height {
+        for x in 0..<width {
+            var total = 0
+            for subY in 0..<3 {
+                let sourceY = min(sourceHeight - 1, ((y * 3 + subY) * sourceHeight) / (height * 3))
+                for subX in 0..<3 {
+                    let sourceX = min(sourceWidth - 1, ((x * 3 + subX) * sourceWidth) / (width * 3))
+                    total += Int(pixels[sourceY * rowBytes + sourceX])
+                }
+            }
+            result[y * width + x] = UInt8(total / 9)
+        }
+    }
+    return result
 }
 
 func lumaStatistics(_ bytes: [UInt8]) -> (mean: Double, stdDev: Double) {

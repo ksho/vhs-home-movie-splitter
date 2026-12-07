@@ -2,8 +2,7 @@ import Foundation
 
 /// Everything tunable about detection. Defaults are starting points, not
 /// gospel — run `vhssplit plot` on a real tape and adjust against the actual
-/// noise floor. Re-detection replays cached samples, so this is cheap to
-/// iterate on.
+/// noise floor.
 public struct DetectionSettings: Codable, Equatable, Sendable {
     /// Below this mean luma a frame may be black. VHS black floats well above
     /// zero, so this is deliberately generous.
@@ -16,14 +15,19 @@ public struct DetectionSettings: Codable, Equatable, Sendable {
     /// ...and changes completely frame to frame. Both must hold, which is what
     /// separates snow from a busy but coherent picture.
     public var noiseTemporalDeltaThreshold: Double
-    /// Non-content shorter than this is a dark scene or a dropout, not a gap.
+    /// A gap at least this long is cut automatically.
     public var minGapDuration: Double
-    /// Content shorter than this is junk between recordings.
+    /// A gap shorter than `minGapDuration` but at least this long is not cut;
+    /// it is offered as a suggestion for a person to decide.
+    public var suggestGapDuration: Double
+    /// Content shorter than this is set aside (and reported), not exported.
     public var minSegmentDuration: Double
-    /// Trimmed off each end of a kept segment so gap edges do not bleed in.
-    public var segmentPadding: Double
+    /// How far a segment reaches *into* the gap on each side. Outward, never
+    /// inward: a little black at the ends of a file is harmless, a clipped
+    /// first second of a recording is not.
+    public var boundaryMargin: Double
     /// A backwards clock jump, or a forward jump exceeding elapsed footage by
-    /// more than this many minutes, marks a boundary on its own.
+    /// more than this many minutes, is suggested as a boundary.
     public var clockJumpToleranceMinutes: Int
 
     public static let `default` = DetectionSettings(
@@ -32,8 +36,9 @@ public struct DetectionSettings: Codable, Equatable, Sendable {
         noiseStdDevThreshold: 0.22,
         noiseTemporalDeltaThreshold: 0.18,
         minGapDuration: 1.5,
+        suggestGapDuration: 0.75,
         minSegmentDuration: 20.0,
-        segmentPadding: 0.25,
+        boundaryMargin: 0.5,
         clockJumpToleranceMinutes: 5
     )
 
@@ -43,8 +48,9 @@ public struct DetectionSettings: Codable, Equatable, Sendable {
         noiseStdDevThreshold: Double,
         noiseTemporalDeltaThreshold: Double,
         minGapDuration: Double,
+        suggestGapDuration: Double,
         minSegmentDuration: Double,
-        segmentPadding: Double,
+        boundaryMargin: Double,
         clockJumpToleranceMinutes: Int
     ) {
         self.blackLumaThreshold = blackLumaThreshold
@@ -52,8 +58,9 @@ public struct DetectionSettings: Codable, Equatable, Sendable {
         self.noiseStdDevThreshold = noiseStdDevThreshold
         self.noiseTemporalDeltaThreshold = noiseTemporalDeltaThreshold
         self.minGapDuration = minGapDuration
+        self.suggestGapDuration = suggestGapDuration
         self.minSegmentDuration = minSegmentDuration
-        self.segmentPadding = segmentPadding
+        self.boundaryMargin = boundaryMargin
         self.clockJumpToleranceMinutes = clockJumpToleranceMinutes
     }
 }
@@ -63,7 +70,16 @@ public struct Gap: Equatable, Sendable {
     public var start: Double
     public var end: Double
     public var kind: FrameClass
+
+    public init(start: Double, end: Double, kind: FrameClass) {
+        self.start = start
+        self.end = end
+        self.kind = kind
+    }
+
     public var duration: Double { end - start }
+    public var midpoint: Double { (start + end) / 2 }
+    public var reason: BoundaryReason { kind == .noise ? .noiseGap : .blackGap }
 }
 
 public enum GapDetector {
@@ -83,12 +99,15 @@ public enum GapDetector {
         return .content
     }
 
-    /// Contiguous runs of non-content that last at least `minGapDuration`.
+    /// Contiguous runs of non-content lasting at least `minimumDuration`
+    /// (default: `settings.minGapDuration`).
     public static func findGaps(
         in samples: [FrameSample],
-        settings: DetectionSettings = .default
+        settings: DetectionSettings = .default,
+        minimumDuration: Double? = nil
     ) -> [Gap] {
         guard samples.count > 1 else { return [] }
+        let threshold = minimumDuration ?? settings.minGapDuration
 
         var gaps: [Gap] = []
         var runStart: Int?
@@ -97,13 +116,12 @@ public enum GapDetector {
         func closeRun(endingBefore index: Int) {
             guard let first = runStart else { return }
             runStart = nil
-            let last = index - 1
+            defer { sawNoise = false }
             // A run's span reaches to the next sample, since the gap persisted
             // through the interval that sample terminates.
             let start = samples[first].time
-            let end = index < samples.count ? samples[index].time : samples[last].time
-            defer { sawNoise = false }
-            guard end - start >= settings.minGapDuration else { return }
+            let end = index < samples.count ? samples[index].time : samples[index - 1].time
+            guard end - start >= threshold else { return }
             gaps.append(Gap(start: start, end: end, kind: sawNoise ? .noise : .black))
         }
 
@@ -121,100 +139,127 @@ public enum GapDetector {
         return gaps
     }
 
-    /// Turns gaps into the segments between them.
+    /// Splits a tape at its gaps and at any accepted suggestions.
     ///
-    /// `clockBoundaries` are extra split points contributed by burned-in
-    /// timestamps — a date change or a clock that ran backwards. They cut even
-    /// where the picture is continuous, which is the only way to catch two
-    /// recordings made back to back with no gap between them.
+    /// Each segment reaches `boundaryMargin` into the gap on either side, but
+    /// never past the gap's midpoint — so two neighbours can never overlap,
+    /// and whatever imprecision the exporter has lands in dead tape.
+    ///
+    /// `kept` are worth exporting. `setAside` are stretches of picture too
+    /// short to count as a recording; they are returned rather than silently
+    /// discarded so they can be shown and rescued.
+    public static func partition(
+        gaps: [Gap],
+        duration: Double,
+        acceptedCuts: [SuggestedCut] = [],
+        settings: DetectionSettings = .default
+    ) -> (kept: [Segment], setAside: [Segment]) {
+        struct Cut {
+            var endOfPrevious: Double
+            var startOfNext: Double
+            var reason: BoundaryReason
+        }
+
+        var cuts: [Cut] = gaps.map { gap in
+            Cut(
+                endOfPrevious: min(gap.start + settings.boundaryMargin, gap.midpoint),
+                startOfNext: max(gap.end - settings.boundaryMargin, gap.midpoint),
+                reason: gap.reason
+            )
+        }
+        for cut in acceptedCuts where cut.time > 0 && cut.time < duration {
+            // A suggestion landing inside a detected gap is the same event
+            // seen twice; the gap already covers it.
+            let insideGap = gaps.contains { cut.time >= $0.start && cut.time <= $0.end }
+            if !insideGap {
+                cuts.append(Cut(endOfPrevious: cut.time, startOfNext: cut.time, reason: cut.reason))
+            }
+        }
+        cuts.sort { $0.endOfPrevious < $1.endOfPrevious }
+
+        var kept: [Segment] = []
+        var setAside: [Segment] = []
+
+        func append(_ start: Double, _ end: Double, _ startReason: BoundaryReason, _ endReason: BoundaryReason) {
+            guard end > start else { return }
+            let segment = Segment(start: start, end: end, startReason: startReason, endReason: endReason)
+            if segment.duration >= settings.minSegmentDuration {
+                kept.append(segment)
+            } else if segment.duration > 2 * settings.boundaryMargin + 0.1 {
+                // Anything shorter than that is only the margins of a gap at
+                // the head or tail of the tape — no picture in it at all.
+                var disabled = segment
+                disabled.isEnabled = false
+                setAside.append(disabled)
+            }
+        }
+
+        var cursor = 0.0
+        var cursorReason = BoundaryReason.startOfTape
+        for cut in cuts {
+            append(cursor, cut.endOfPrevious, cursorReason, cut.reason)
+            cursor = max(cursor, cut.startOfNext)
+            cursorReason = cut.reason
+        }
+        append(cursor, duration, cursorReason, .endOfTape)
+
+        return (kept, setAside)
+    }
+
+    /// Convenience: detect gaps in `samples` and split at them.
     public static func segments(
         from samples: [FrameSample],
         duration: Double,
         clockBoundaries: [Double] = [],
         settings: DetectionSettings = .default
     ) -> [Segment] {
-        let gaps = findGaps(in: samples, settings: settings)
-
-        // Build the boundary list: tape ends, gap midpoints, clock jumps.
-        var cuts: [(time: Double, reason: BoundaryReason)] = []
-        for gap in gaps {
-            cuts.append((gap.start, gap.kind == .noise ? .noiseGap : .blackGap))
-            cuts.append((gap.end, gap.kind == .noise ? .noiseGap : .blackGap))
-        }
-        for time in clockBoundaries where time > 0 && time < duration {
-            // A clock jump that lands inside a detected gap is the same event
-            // seen twice; the gap already covers it.
-            let insideGap = gaps.contains { time >= $0.start && time <= $0.end }
-            if !insideGap {
-                cuts.append((time, .clockJump))
-                cuts.append((time, .clockJump))
-            }
-        }
-        cuts.sort { $0.time < $1.time }
-
-        // Walk the cuts pairwise: content lives between an end-cut and the
-        // next start-cut. Seed with the head of the tape.
-        var segments: [Segment] = []
-        var cursor = 0.0
-        var cursorReason = BoundaryReason.startOfTape
-        var index = 0
-
-        while index < cuts.count {
-            let cutStart = cuts[index]
-            // Close the segment running up to this cut.
-            appendSegment(
-                &segments,
-                start: cursor,
-                end: cutStart.time,
-                startReason: cursorReason,
-                endReason: cutStart.reason,
-                settings: settings
-            )
-            // Skip the paired closing cut and resume after it.
-            index += 1
-            if index < cuts.count {
-                cursor = cuts[index].time
-                cursorReason = cuts[index].reason
-                index += 1
-            } else {
-                cursor = cutStart.time
-                cursorReason = cutStart.reason
-            }
-        }
-
-        appendSegment(
-            &segments,
-            start: cursor,
-            end: duration,
-            startReason: cursorReason,
-            endReason: .endOfTape,
+        partition(
+            gaps: findGaps(in: samples, settings: settings),
+            duration: duration,
+            acceptedCuts: clockBoundaries.map { SuggestedCut(time: $0, reason: .clockJump) },
             settings: settings
-        )
+        ).kept
+    }
+}
 
-        return segments
+/// Sharpens a coarsely-located gap edge to the exact frame.
+///
+/// The first pass samples a couple of frames a second, so it knows a gap's
+/// edges only to within one sampling interval. Here every frame in a narrow
+/// window around the edge is examined, and the edge moves to the first frame
+/// that is actually blank (or the first that is actually picture again).
+public enum GapRefiner {
+
+    /// `dense` must end inside the gap. Returns the time of the first blank
+    /// frame of the unbroken blank run the window ends with.
+    public static func refinedStart(
+        dense: [FrameSample],
+        settings: DetectionSettings
+    ) -> Double? {
+        let sorted = dense.sorted { $0.time < $1.time }
+        guard let last = sorted.last,
+              GapDetector.classify(last, settings: settings) != .content
+        else { return nil }
+
+        var edge = last.time
+        for sample in sorted.reversed() {
+            if GapDetector.classify(sample, settings: settings) == .content { break }
+            edge = sample.time
+        }
+        return edge
     }
 
-    private static func appendSegment(
-        _ segments: inout [Segment],
-        start: Double,
-        end: Double,
-        startReason: BoundaryReason,
-        endReason: BoundaryReason,
+    /// `dense` must begin inside the gap. Returns the time of the first frame
+    /// of picture after the unbroken blank run the window begins with.
+    public static func refinedEnd(
+        dense: [FrameSample],
         settings: DetectionSettings
-    ) {
-        guard end - start >= settings.minSegmentDuration else { return }
-        // Pad inward, but never at the tape's own ends — there is nothing
-        // there to bleed in from.
-        let padStart = startReason == .startOfTape ? start : start + settings.segmentPadding
-        let padEnd = endReason == .endOfTape ? end : end - settings.segmentPadding
-        guard padEnd > padStart else { return }
-        segments.append(
-            Segment(
-                start: padStart,
-                end: padEnd,
-                startReason: startReason,
-                endReason: endReason
-            )
-        )
+    ) -> Double? {
+        let sorted = dense.sorted { $0.time < $1.time }
+        guard let first = sorted.first,
+              GapDetector.classify(first, settings: settings) != .content
+        else { return nil }
+
+        return sorted.first { GapDetector.classify($0, settings: settings) == .content }?.time
     }
 }

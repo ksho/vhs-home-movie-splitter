@@ -266,6 +266,25 @@ public enum BoundaryReason: String, Codable, Sendable {
     case endOfTape
 }
 
+/// A place the tape *might* divide, left for a person to decide.
+///
+/// Automatic cuts are reserved for unmistakable gaps. Anything weaker — a
+/// blank stretch too short to be sure of, or a jump in the burned-in clock —
+/// is offered, never applied on its own.
+public struct SuggestedCut: Codable, Equatable, Identifiable, Sendable {
+    public var id: UUID
+    public var time: Double
+    public var reason: BoundaryReason
+    public var detail: String
+
+    public init(id: UUID = UUID(), time: Double, reason: BoundaryReason, detail: String = "") {
+        self.id = id
+        self.time = time
+        self.reason = reason
+        self.detail = detail
+    }
+}
+
 /// One recording, to become one output file.
 public struct Segment: Codable, Equatable, Identifiable, Sendable {
     public var id: UUID
@@ -350,6 +369,11 @@ public struct TapeAnalysis: Codable, Sendable {
     public var tapeNumber: String?
     /// The span the label claims the tape covers. Bounds every date on it.
     public var dateRange: FilenameDateRange?
+    /// Possible boundaries that were not cut automatically.
+    public var suggestedCuts: [SuggestedCut]
+    /// Stretches of picture too short to count as a recording. Not exported,
+    /// but kept visible so nothing disappears without being seen.
+    public var setAside: [Segment]
 
     public init(
         sourceURL: URL,
@@ -358,7 +382,9 @@ public struct TapeAnalysis: Codable, Sendable {
         segments: [Segment],
         tapeEventName: String? = nil,
         tapeNumber: String? = nil,
-        dateRange: FilenameDateRange? = nil
+        dateRange: FilenameDateRange? = nil,
+        suggestedCuts: [SuggestedCut] = [],
+        setAside: [Segment] = []
     ) {
         self.sourceURL = sourceURL
         self.info = info
@@ -367,6 +393,8 @@ public struct TapeAnalysis: Codable, Sendable {
         self.tapeEventName = tapeEventName
         self.tapeNumber = tapeNumber
         self.dateRange = dateRange
+        self.suggestedCuts = suggestedCuts
+        self.setAside = setAside
     }
 }
 

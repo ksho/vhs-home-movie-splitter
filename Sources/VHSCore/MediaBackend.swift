@@ -77,6 +77,15 @@ public protocol MediaBackend: Sendable {
         progress: @Sendable @escaping (Double) -> Void
     ) async throws -> [FrameSample]
 
+    /// Every frame between `start` and `end`, for pinning a gap's edge to the
+    /// exact frame once the coarse pass has found roughly where it is.
+    func denseSamples(
+        url: URL,
+        start: Double,
+        end: Double,
+        settings: SamplingSettings
+    ) async throws -> [FrameSample]
+
     /// Full-resolution frames cropped to the region where a camcorder stamps
     /// its timestamp, ready for text recognition.
     func ocrFrames(

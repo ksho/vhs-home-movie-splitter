@@ -2,43 +2,43 @@ import Foundation
 
 /// Builds output filenames.
 ///
-/// Shape is `YYYY-MM-DD_Event-Name_NN.ext`. The date leads so a folder sorts
-/// chronologically; the event name is kept because it is information you
-/// already took the trouble to record; the index disambiguates several
-/// recordings from one tape.
+/// A segment is named by its date only when that date was actually read off
+/// the picture (or typed in by a person):
 ///
-/// A date that came from the source file's own timestamp is not a real
-/// recording date, so it is marked `_undated` rather than passed off as one.
+///     1992-04-05 - 03.mp4
+///
+/// Otherwise it keeps the source file's own name, which is the only honest
+/// label available, plus its position on the tape:
+///
+///     08. Home Movies 7-6-90 - 12-12-90 - 03.mp4
+///
+/// No guessed dates. The number is always the segment's position on the tape,
+/// so files from one tape keep their order whichever form their name takes.
 public struct SegmentNamer {
 
-    public var maximumEventNameLength: Int
+    public init() {}
 
-    public init(maximumEventNameLength: Int = 60) {
-        self.maximumEventNameLength = maximumEventNameLength
-    }
-
-    /// Names every segment, resolving collisions so nothing silently
-    /// overwrites anything else.
+    /// Names every segment. Results are unique among themselves and against
+    /// `taken` (compared case-insensitively, as the file system does).
     public func filenames(
         for segments: [Segment],
         fileExtension: String,
-        fallbackDate: Date? = nil
+        sourceName: String,
+        avoiding taken: Set<String> = []
     ) -> [String] {
-        var used = Set<String>()
+        var used = Set(taken.map { $0.lowercased() })
         var results: [String] = []
         let width = max(2, String(segments.count).count)
+        let fallback = Self.sanitised(sourceName) ?? "Untitled"
 
         for (offset, segment) in segments.enumerated() {
-            let base = baseName(
-                for: segment,
-                index: offset + 1,
-                indexWidth: width,
-                fallbackDate: fallbackDate
-            )
+            let label = Self.readDate(of: segment)?.isoDate ?? fallback
+            let base = "\(label) - " + String(format: "%0\(width)d", offset + 1)
+
             var candidate = "\(base).\(fileExtension)"
             var suffix = 2
             while used.contains(candidate.lowercased()) {
-                candidate = "\(base)-\(suffix).\(fileExtension)"
+                candidate = "\(base) (\(suffix)).\(fileExtension)"
                 suffix += 1
             }
             used.insert(candidate.lowercased())
@@ -48,73 +48,24 @@ public struct SegmentNamer {
         return results
     }
 
-    func baseName(
-        for segment: Segment,
-        index: Int,
-        indexWidth: Int,
-        fallbackDate: Date?
-    ) -> String {
-        let resolved = segment.date ?? Self.fallbackStamp(from: fallbackDate)
-
-        var parts: [String] = []
-        parts.append(resolved?.stamp.isoDate ?? "undated")
-
-        if let event = segment.eventName.flatMap({ Self.slug($0, limit: maximumEventNameLength) }) {
-            parts.append(event)
+    /// The segment's date, if it is one that was read rather than inferred.
+    public static func readDate(of segment: Segment) -> BurnInStamp? {
+        guard let date = segment.date else { return nil }
+        switch date.source {
+        case .burnIn, .manual: return date.stamp
+        case .filename, .filenameRange, .fileCreation: return nil
         }
-
-        parts.append(String(format: "%0\(indexWidth)d", index))
-
-        // Anything that is a guess says so: `est` for a date inferred from a
-        // tape-spanning label, `undated` for the file's own timestamp.
-        if let marker = resolved?.source.marker {
-            parts.append(marker)
-        }
-
-        return parts.joined(separator: "_")
     }
 
-    /// The source file's modification date, used only when nothing better
-    /// exists. Always flagged.
-    public static func fallbackStamp(from date: Date?) -> DatedStamp? {
-        guard let date else { return nil }
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = .current
-        let parts = calendar.dateComponents([.year, .month, .day], from: date)
-        guard let year = parts.year, let month = parts.month, let day = parts.day else { return nil }
-        return DatedStamp(
-            stamp: BurnInStamp(year: year, month: month, day: day),
-            source: .fileCreation,
-            confidence: 0
-        )
-    }
-
-    /// Turns free text into a filename-safe fragment: `Marching Band` becomes
-    /// `Marching-Band`.
-    public static func slug(_ text: String, limit: Int = 60) -> String? {
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: " -'&+"))
-        let filtered = String(text.unicodeScalars.map { allowed.contains($0) ? Character($0) : " " })
-
-        let words = filtered
-            .components(separatedBy: .whitespaces)
-            .filter { !$0.isEmpty }
-        guard !words.isEmpty else { return nil }
-
-        var slug = words.joined(separator: "-")
-        while slug.contains("--") {
-            slug = slug.replacingOccurrences(of: "--", with: "-")
-        }
-        slug = slug.trimmingCharacters(in: CharacterSet(charactersIn: "-'& "))
-
-        if slug.count > limit {
-            slug = String(slug.prefix(limit))
-            // Do not end mid-word.
-            if let lastDash = slug.lastIndex(of: "-"), slug.distance(from: slug.startIndex, to: lastDash) > limit / 2 {
-                slug = String(slug[slug.startIndex..<lastDash])
-            }
-            slug = slug.trimmingCharacters(in: CharacterSet(charactersIn: "-'& "))
-        }
-
-        return slug.isEmpty ? nil : slug
+    /// A source name made safe to reuse as a filename. Only the characters a
+    /// Mac file system cannot hold are replaced; everything else is kept as
+    /// the person wrote it.
+    public static func sanitised(_ name: String) -> String? {
+        let cleaned = name
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = cleaned.hasPrefix(".") ? String(cleaned.drop { $0 == "." }) : cleaned
+        return trimmed.isEmpty ? nil : trimmed
     }
 }
