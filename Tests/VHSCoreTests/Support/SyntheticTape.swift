@@ -211,16 +211,46 @@ struct SyntheticTape {
         var frame = 0
         var audioPosition = 0
 
-        // Whichever stream is further behind goes next, which is what keeps
-        // the writer's interleaving buffers from filling on one side.
-        while frame < totalFrames || (audioInput != nil && audioPosition < totalAudioSamples) {
-            let videoTime = frame < totalFrames ? Double(frame) / fps : Double.infinity
-            let audioTime = (audioInput != nil && audioPosition < totalAudioSamples)
-                ? Double(audioPosition) / Double(audioSampleRate)
-                : Double.infinity
+        // The stream that is further behind goes next when it can take data.
+        // When it cannot, the other one is fed instead: the writer holds one
+        // input back until the other catches up, so insisting on strict
+        // turns stalls both. Each input is closed as soon as it is complete,
+        // which releases the writer from waiting on it.
+        var stalls = 0
+        while true {
+            let videoLeft = frame < totalFrames
+            let audioLeft = audioInput != nil && audioPosition < totalAudioSamples
+            if !videoLeft && !audioLeft { break }
 
-            if videoTime <= audioTime {
-                try await waitUntilReady(videoInput, writer: writer)
+            let videoTime = Double(frame) / fps
+            let audioTime = Double(audioPosition) / Double(audioSampleRate)
+            let videoReady = videoLeft && videoInput.isReadyForMoreMediaData
+            let audioReady = audioLeft && (audioInput?.isReadyForMoreMediaData ?? false)
+
+            let writeVideo: Bool
+            if videoReady && audioReady {
+                writeVideo = videoTime <= audioTime
+            } else if videoReady {
+                writeVideo = true
+            } else if audioReady {
+                writeVideo = false
+            } else {
+                if writer.status == .failed {
+                    throw Failure.writer("the writer failed: \(String(describing: writer.error))")
+                }
+                try await Task.sleep(nanoseconds: 2_000_000)
+                stalls += 1
+                if stalls > 15_000 {
+                    throw Failure.writer(
+                        "no input became ready for more data (frame \(frame) of \(totalFrames), "
+                            + "audio sample \(audioPosition) of \(totalAudioSamples))"
+                    )
+                }
+                continue
+            }
+            stalls = 0
+
+            if writeVideo {
                 guard let pool = adaptor.pixelBufferPool else { throw Failure.writer("no pixel buffer pool") }
                 var created: CVPixelBuffer?
                 CVPixelBufferPoolCreatePixelBuffer(nil, pool, &created)
@@ -231,8 +261,8 @@ struct SyntheticTape {
                     throw Failure.writer("appending frame \(frame) failed: \(String(describing: writer.error))")
                 }
                 frame += 1
+                if frame == totalFrames { videoInput.markAsFinished() }
             } else if let audioInput, let audioFormat {
-                try await waitUntilReady(audioInput, writer: writer)
                 let count = min(audioChunk, totalAudioSamples - audioPosition)
                 let buffer = try audioBuffer(
                     format: audioFormat,
@@ -244,11 +274,12 @@ struct SyntheticTape {
                     throw Failure.writer("appending audio failed: \(String(describing: writer.error))")
                 }
                 audioPosition += count
+                if audioPosition == totalAudioSamples { audioInput.markAsFinished() }
             }
         }
 
-        videoInput.markAsFinished()
-        audioInput?.markAsFinished()
+        if totalFrames == 0 { videoInput.markAsFinished() }
+        if totalAudioSamples == 0 { audioInput?.markAsFinished() }
         writer.endSession(atSourceTime: CMTime(seconds: totalDuration, preferredTimescale: 600))
         await writer.finishWriting()
         guard writer.status == .completed else {
@@ -260,20 +291,6 @@ struct SyntheticTape {
 
     static func remove(_ output: Output) {
         try? FileManager.default.removeItem(at: output.url)
-    }
-
-    // MARK: - Waiting
-
-    private static func waitUntilReady(_ input: AVAssetWriterInput, writer: AVAssetWriter) async throws {
-        var waits = 0
-        while !input.isReadyForMoreMediaData {
-            if writer.status == .failed {
-                throw Failure.writer("the writer failed: \(String(describing: writer.error))")
-            }
-            try await Task.sleep(nanoseconds: 2_000_000)
-            waits += 1
-            if waits > 5_000 { throw Failure.writer("an input never became ready for more data") }
-        }
     }
 
     // MARK: - Audio
