@@ -34,8 +34,14 @@ struct DetectionOptions: ParsableArguments {
     @Option(help: "Frame-to-frame change above which a frame may be analog snow (0-1).")
     var noiseDelta: Double = DetectionSettings.default.noiseTemporalDeltaThreshold
 
-    @Option(help: "Shortest gap that separates two recordings, in seconds.")
+    @Option(help: "Shortest blank stretch cut automatically, in seconds.")
     var minGap: Double = DetectionSettings.default.minGapDuration
+
+    @Option(help: "Shortest blank stretch offered as a suggested cut, in seconds.")
+    var suggestGap: Double = DetectionSettings.default.suggestGapDuration
+
+    @Option(help: "How far each segment reaches into the blank beside it, in seconds.")
+    var boundaryMargin: Double = DetectionSettings.default.boundaryMargin
 
     @Option(help: "Shortest run of content worth keeping, in seconds.")
     var minSegment: Double = DetectionSettings.default.minSegmentDuration
@@ -52,6 +58,9 @@ struct DetectionOptions: ParsableArguments {
     @Flag(help: "Ignore cached analysis and decode the tape again.")
     var noCache: Bool = false
 
+    @Flag(help: "Turn every suggested cut into a real one.")
+    var applySuggestions: Bool = false
+
     var pipelineSettings: PipelineSettings {
         var settings = PipelineSettings.default
         settings.detection.blackLumaThreshold = blackLuma
@@ -59,6 +68,8 @@ struct DetectionOptions: ParsableArguments {
         settings.detection.noiseStdDevThreshold = noiseDeviation
         settings.detection.noiseTemporalDeltaThreshold = noiseDelta
         settings.detection.minGapDuration = minGap
+        settings.detection.suggestGapDuration = suggestGap
+        settings.detection.boundaryMargin = boundaryMargin
         settings.detection.minSegmentDuration = minSegment
         settings.sampling = SamplingSettings(
             samplesPerSecond: sampleRate,
@@ -68,6 +79,7 @@ struct DetectionOptions: ParsableArguments {
         )
         settings.numericOrder = dayFirst ? .dayMonthYear : .monthDayYear
         settings.useCache = !noCache
+        settings.applySuggestions = applySuggestions
         return settings
     }
 }
@@ -138,6 +150,8 @@ struct Analyze: AsyncParsableCommand {
         )
         clearProgressLine()
         printSegmentTable(analysis)
+        let clean = printAnalysisReport(analysis, suggestionsApplied: options.applySuggestions)
+        if !clean { throw ExitCode.failure }
     }
 }
 
@@ -281,6 +295,11 @@ struct Split: AsyncParsableCommand {
         )
         clearProgressLine()
         printSegmentTable(analysis)
+        let clean = printAnalysisReport(analysis, suggestionsApplied: options.applySuggestions)
+        if !clean {
+            // Nothing is written from a tape whose account has a hole.
+            throw ExitCode.failure
+        }
 
         let directory = output.map { URL(fileURLWithPath: $0) }
             ?? url.deletingLastPathComponent().appendingPathComponent(
@@ -366,6 +385,78 @@ func printSegmentTable(_ analysis: TapeAnalysis) {
         ]
         print("  " + columns.map { padded($0.0, to: $0.1) }.joined(separator: "  "))
     }
+}
+
+/// The rest of what the analysis decided, after the segment table: the cuts
+/// made, the cuts only suggested, segments worth a second look, and where
+/// every second of the file went. Returns false when the ledger has a hole.
+func printAnalysisReport(_ analysis: TapeAnalysis, suggestionsApplied: Bool) -> Bool {
+    let segments = analysis.segments
+
+    print("")
+    print(suggestionsApplied ? "Cuts (suggestions applied):" : "Automatic cuts:")
+    var cutCount = 0
+    if segments.count > 1 {
+        for index in 0..<(segments.count - 1) {
+            let before = segments[index]
+            let after = segments[index + 1]
+            let text = "  at \(formatTimecode(before.end)): \(before.endReason.rawValue)"
+            print(text + " (next segment begins \(formatTimecode(after.start)))")
+            cutCount += 1
+        }
+    }
+    if cutCount == 0 { print("  none") }
+
+    print("")
+    print("Suggested cuts (not applied; use --apply-suggestions to accept all):")
+    if analysis.suggestedCuts.isEmpty { print("  none") }
+    for cut in analysis.suggestedCuts {
+        print("  at \(formatTimecode(cut.time)): \(cut.reason.rawValue) — \(cut.detail)")
+    }
+
+    print("")
+    print("Short segments:")
+    let shortSegments = segments.filter { $0.isShort }
+    if shortSegments.isEmpty { print("  none") }
+    for segment in shortSegments {
+        let range = "\(formatTimecode(segment.start)) -> \(formatTimecode(segment.end))"
+        print("  \(range)  (\(formatDuration(segment.duration)))")
+    }
+
+    print("")
+    print("Ledger:")
+    var exported = 0.0
+    var excluded = 0.0
+    var blank = 0.0
+    for entry in analysis.ledger.entries {
+        switch entry.kind {
+        case .exported: exported += entry.range.duration
+        case .excludedByUser: excluded += entry.range.duration
+        case .discardedBlank: blank += entry.range.duration
+        }
+    }
+    print("  exported         \(formatDuration(exported))")
+    print("  excluded by you  \(formatDuration(excluded))")
+    print("  discarded blank  \(formatDuration(blank))")
+
+    if analysis.isIncomplete {
+        print("  warning: \(analysis.holes.count) stretch(es) could not be analysed and were kept, not discarded:")
+        for hole in analysis.holes {
+            print("    \(formatTimecode(hole.start)) -> \(formatTimecode(hole.end))")
+        }
+    }
+
+    let report = analysis.ledger.check()
+    for range in report.uncovered {
+        let text = "\(formatTimecode(range.start)) -> \(formatTimecode(range.end))"
+        print("  ERROR: not accounted for: \(text) (\(String(format: "%.1f", range.duration))s)")
+    }
+    for range in report.doublyCovered {
+        let text = "\(formatTimecode(range.start)) -> \(formatTimecode(range.end))"
+        print("  ERROR: counted twice: \(text) (\(String(format: "%.1f", range.duration))s)")
+    }
+    if report.isClean { print("  every second of the file is accounted for") }
+    return report.isClean
 }
 
 /// Foundation's `String(format:)` will not pad `%@` arguments, so columns are

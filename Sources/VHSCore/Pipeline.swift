@@ -14,6 +14,9 @@ public struct PipelineSettings: Sendable {
     /// which carry no information and should not become event names.
     public var ignoredFilenamePhrases: [String]
     public var useCache: Bool
+    /// Turns every suggested cut into a real one. Off by default: suggestions
+    /// are for a person to decide on.
+    public var applySuggestions: Bool
 
     public static let `default` = PipelineSettings(
         sampling: .default,
@@ -34,7 +37,8 @@ public struct PipelineSettings: Sendable {
         clockSweepInterval: Double,
         ocrFramesPerSegment: Int,
         ignoredFilenamePhrases: [String] = FilenameParser.defaultIgnoredPhrases,
-        useCache: Bool
+        useCache: Bool,
+        applySuggestions: Bool = false
     ) {
         self.sampling = sampling
         self.detection = detection
@@ -44,6 +48,7 @@ public struct PipelineSettings: Sendable {
         self.ocrFramesPerSegment = ocrFramesPerSegment
         self.ignoredFilenamePhrases = ignoredFilenamePhrases
         self.useCache = useCache
+        self.applySuggestions = applySuggestions
     }
 }
 
@@ -155,25 +160,65 @@ public struct SplitterPipeline: Sendable {
             from: credible,
             toleranceMinutes: settings.detection.clockJumpToleranceMinutes
         )
-        let gaps = GapDetector.findGaps(
+        // Looked for at the suggest duration so short blanks are seen too; the
+        // automatic-cut duration then decides which of them are cut.
+        let candidateDuration = min(
+            settings.detection.suggestGapDuration,
+            settings.detection.minGapDuration
+        )
+        let coarseGaps = GapDetector.findGaps(
             in: samples,
             settings: settings.detection,
+            minimumDuration: candidateDuration,
             duration: info.duration
         )
+        var gaps: [Gap] = []
+        for (index, coarse) in coarseGaps.enumerated() {
+            let refined = try await refine(coarse, url: url, info: info, settings: settings)
+            gaps.append(refined)
+            progress(PipelineProgress(
+                stage: .detecting,
+                fraction: Double(index + 1) / Double(coarseGaps.count),
+                detail: "refining gap edges"
+            ))
+        }
         let holes = GapDetector.findHoles(
             in: samples,
             duration: info.duration,
             settings: settings.detection
         )
-        let clockCuts: [SuggestedCut] = clockBoundaries.map { SuggestedCut(time: $0, reason: .clockJump) }
+
+        var automaticGaps: [Gap] = []
+        var suggestedCuts: [SuggestedCut] = []
+        for gap in gaps {
+            if gap.duration >= settings.detection.minGapDuration {
+                automaticGaps.append(gap)
+            } else {
+                suggestedCuts.append(suggestion(for: gap, settings: settings.detection))
+            }
+        }
+        for boundary in clockBoundaries {
+            // A jump inside a blank stretch is the same event as the gap.
+            let insideGap = gaps.contains { boundary >= $0.start && boundary <= $0.end }
+            if !insideGap {
+                suggestedCuts.append(clockSuggestion(at: boundary, observations: credible))
+            }
+        }
+        suggestedCuts.sort { $0.time < $1.time }
+
+        let applying = settings.applySuggestions
+        let cutGaps: [Gap] = applying ? gaps : automaticGaps
+        let acceptedCuts: [SuggestedCut] = applying ? suggestedCuts : []
         var segments = GapDetector.partition(
-            gaps: gaps,
+            gaps: cutGaps,
             duration: info.duration,
-            acceptedCuts: clockCuts,
+            acceptedCuts: acceptedCuts,
             settings: settings.detection
         )
         progress(PipelineProgress(stage: .detecting, fraction: 1, detail: "\(segments.count) segments"))
 
+        // Dates are read after the cut list is final, so every segment is
+        // dated against its own boundaries.
         progress(PipelineProgress(stage: .readingDates, fraction: 0, detail: nil))
         segments = try await assignDates(
             to: segments,
@@ -193,9 +238,93 @@ public struct SplitterPipeline: Sendable {
             segments: segments,
             tapeNumber: parsedName.tapeNumber,
             dateRange: parsedName.range,
+            suggestedCuts: applying ? [] : suggestedCuts,
             gaps: gaps,
             holes: holes
         )
+    }
+
+    // MARK: - Cut candidates
+
+    /// Pins each edge of a coarsely-found gap to the exact frame. An edge whose
+    /// dense window shows no picture at all, or no blank, stays where the
+    /// coarse pass put it.
+    private func refine(
+        _ gap: Gap,
+        url: URL,
+        info: MediaInfo,
+        settings: PipelineSettings
+    ) async throws -> Gap {
+        let spacing = 1.0 / max(settings.sampling.samplesPerSecond, 0.1)
+        var start = gap.start
+        var end = gap.end
+
+        if gap.start > 0 {
+            let low = max(0.0, gap.start - spacing)
+            let high = min(gap.start + spacing, gap.midpoint)
+            if high > low {
+                let dense = try await backend.denseSamples(
+                    url: url,
+                    start: low,
+                    end: high,
+                    settings: settings.sampling
+                )
+                let sawPicture = dense.contains {
+                    GapDetector.classify($0, settings: settings.detection) == .content
+                }
+                if sawPicture,
+                   let edge = GapRefiner.refinedStart(dense: dense, settings: settings.detection),
+                   edge < gap.end {
+                    start = edge
+                }
+            }
+        }
+
+        if gap.end < info.duration {
+            let low = max(gap.midpoint, gap.end - spacing)
+            let high = min(gap.end + spacing / 2, info.duration)
+            if high > low {
+                let dense = try await backend.denseSamples(
+                    url: url,
+                    start: low,
+                    end: high,
+                    settings: settings.sampling
+                )
+                if let edge = GapRefiner.refinedEnd(dense: dense, settings: settings.detection),
+                   edge > start {
+                    end = edge
+                }
+            }
+        }
+
+        return Gap(start: start, end: end, kind: gap.kind)
+    }
+
+    private func suggestion(for gap: Gap, settings: DetectionSettings) -> SuggestedCut {
+        let word = gap.kind == .noise ? "snow" : "black"
+        let length = String(format: "%.1f", gap.duration)
+        let needed = String(format: "%.1f", settings.minGapDuration)
+        return SuggestedCut(
+            time: gap.midpoint,
+            reason: gap.reason,
+            detail: "\(length)s of \(word); automatic cuts need at least \(needed)s"
+        )
+    }
+
+    private func clockSuggestion(at time: Double, observations: [StampObservation]) -> SuggestedCut {
+        let sorted = observations.sorted { $0.time < $1.time }
+        let before = sorted.last { $0.time < time }
+        let after = sorted.first { $0.time > time }
+        var detail = "burned-in clock jumps here"
+        if let before, let after {
+            detail = "burned-in clock jumps from \(stampText(before.stamp)) to \(stampText(after.stamp))"
+        }
+        return SuggestedCut(time: time, reason: .clockJump, detail: detail)
+    }
+
+    private func stampText(_ stamp: BurnInStamp) -> String {
+        guard let hour = stamp.hour, let minute = stamp.minute else { return stamp.isoDate }
+        return stamp.isoDate + String(format: " %02d:%02d", hour, minute)
     }
 
     private func sweepTimestamps(

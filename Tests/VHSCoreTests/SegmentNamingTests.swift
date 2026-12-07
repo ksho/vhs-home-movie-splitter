@@ -140,48 +140,6 @@ final class SegmentNamingTests: XCTestCase {
 
     // MARK: - One naming path for dry run and export
 
-    private struct StubBackend: MediaBackend {
-        var name: String { "stub" }
-
-        func canOpen(_ url: URL) async -> Bool { true }
-
-        func probe(_ url: URL) async throws -> MediaInfo {
-            MediaInfo(
-                duration: 180,
-                videoCodec: "avc1",
-                width: 640,
-                height: 480,
-                nominalFrameRate: 30,
-                hasAudio: false,
-                passthroughFileExtension: "mp4"
-            )
-        }
-
-        func sampleFrames(
-            url: URL,
-            info: MediaInfo,
-            settings: SamplingSettings,
-            progress: @Sendable @escaping (Double) -> Void
-        ) async throws -> [FrameSample] { [] }
-
-        func denseSamples(
-            url: URL,
-            start: Double,
-            end: Double,
-            settings: SamplingSettings
-        ) async throws -> [FrameSample] { [] }
-
-        func ocrFrames(
-            url: URL,
-            at times: [Double],
-            bottomStripFraction: Double
-        ) async throws -> [OCRFrame] { [] }
-
-        func exportSegment(url: URL, start: Double, end: Double, to output: URL) async throws {
-            FileManager.default.createFile(atPath: output.path, contents: Data("segment".utf8))
-        }
-    }
-
     func testDryRunNamesAreTheNamesExportWrites() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("vhs-naming-\(UUID().uuidString)", isDirectory: true)
@@ -193,7 +151,7 @@ final class SegmentNamingTests: XCTestCase {
         try Data("original".utf8).write(to: existing)
 
         let source = URL(fileURLWithPath: "/tapes/\(tapeName).mp4")
-        let info = try await StubBackend().probe(source)
+        let info = try await FakeMediaBackend(duration: 180).probe(source)
         let analysis = TapeAnalysis(
             sourceURL: source,
             info: info,
@@ -211,7 +169,7 @@ final class SegmentNamingTests: XCTestCase {
             "\(tapeName) - 02.mp4",
         ])
 
-        let results = try await SplitterPipeline(backend: StubBackend()).export(
+        let results = try await SplitterPipeline(backend: FakeMediaBackend(duration: 180)).export(
             analysis: analysis,
             to: directory
         )
