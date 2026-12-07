@@ -9,22 +9,59 @@ import Foundation
 /// segmentation immediately, without touching the source file again.
 public struct AnalysisCache: Sendable {
 
-    public struct Entry: Codable, Sendable {
+    /// Bumped whenever the shape or meaning of a stored entry changes, so an
+    /// entry written by an older build is ignored rather than misread.
+    public static let currentFormatVersion = 2
+
+    /// The decoded frame samples. Expensive to make, and independent of
+    /// everything about reading dates.
+    public struct SamplesEntry: Codable, Sendable {
+        public var formatVersion: Int
         public var samples: [FrameSample]
         public var info: MediaInfo
-        public var observations: [CachedObservation]
         public var samplingSettings: SamplingSettings
 
         public init(
             samples: [FrameSample],
             info: MediaInfo,
-            observations: [CachedObservation],
-            samplingSettings: SamplingSettings
+            samplingSettings: SamplingSettings,
+            formatVersion: Int = AnalysisCache.currentFormatVersion
         ) {
+            self.formatVersion = formatVersion
             self.samples = samples
             self.info = info
-            self.observations = observations
             self.samplingSettings = samplingSettings
+        }
+    }
+
+    /// The settings that shape what text recognition reads off the tape.
+    public struct ReadingSettings: Codable, Equatable, Sendable {
+        public var numericOrder: NumericDateOrder
+        public var sweepInterval: Double
+        public var bottomStripFraction: Double
+
+        public init(numericOrder: NumericDateOrder, sweepInterval: Double, bottomStripFraction: Double) {
+            self.numericOrder = numericOrder
+            self.sweepInterval = sweepInterval
+            self.bottomStripFraction = bottomStripFraction
+        }
+    }
+
+    /// The whole-tape timestamp sweep. Kept apart from the samples so that a
+    /// run which only made samples can never hide the sweep from a later one.
+    public struct ReadingsEntry: Codable, Sendable {
+        public var formatVersion: Int
+        public var observations: [CachedObservation]
+        public var readingSettings: ReadingSettings
+
+        public init(
+            observations: [CachedObservation],
+            readingSettings: ReadingSettings,
+            formatVersion: Int = AnalysisCache.currentFormatVersion
+        ) {
+            self.formatVersion = formatVersion
+            self.observations = observations
+            self.readingSettings = readingSettings
         }
     }
 
@@ -52,18 +89,39 @@ public struct AnalysisCache: Sendable {
         }
     }
 
-    public func load(for url: URL, settings: SamplingSettings) -> Entry? {
-        guard let key = try? cacheKey(for: url, settings: settings) else { return nil }
-        let path = directory.appendingPathComponent("\(key).json")
+    public func loadSamples(for url: URL, settings: SamplingSettings) -> SamplesEntry? {
+        guard let path = samplesPath(for: url, settings: settings) else { return nil }
         guard let data = try? Data(contentsOf: path) else { return nil }
-        return try? JSONDecoder().decode(Entry.self, from: data)
+        guard let entry = try? JSONDecoder().decode(SamplesEntry.self, from: data) else { return nil }
+        guard entry.formatVersion == Self.currentFormatVersion else { return nil }
+        return entry
     }
 
-    public func store(_ entry: Entry, for url: URL, settings: SamplingSettings) {
-        guard let key = try? cacheKey(for: url, settings: settings) else { return }
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        guard let data = try? JSONEncoder().encode(entry) else { return }
-        try? data.write(to: directory.appendingPathComponent("\(key).json"))
+    public func storeSamples(_ entry: SamplesEntry, for url: URL, settings: SamplingSettings) {
+        guard let path = samplesPath(for: url, settings: settings) else { return }
+        write(entry, to: path)
+    }
+
+    public func loadReadings(
+        for url: URL,
+        sampling: SamplingSettings,
+        reading: ReadingSettings
+    ) -> ReadingsEntry? {
+        guard let path = readingsPath(for: url, sampling: sampling, reading: reading) else { return nil }
+        guard let data = try? Data(contentsOf: path) else { return nil }
+        guard let entry = try? JSONDecoder().decode(ReadingsEntry.self, from: data) else { return nil }
+        guard entry.formatVersion == Self.currentFormatVersion else { return nil }
+        return entry
+    }
+
+    public func storeReadings(
+        _ entry: ReadingsEntry,
+        for url: URL,
+        sampling: SamplingSettings,
+        reading: ReadingSettings
+    ) {
+        guard let path = readingsPath(for: url, sampling: sampling, reading: reading) else { return }
+        write(entry, to: path)
     }
 
     public func clear() throws {
@@ -71,25 +129,54 @@ public struct AnalysisCache: Sendable {
         try FileManager.default.removeItem(at: directory)
     }
 
-    /// Keyed on identity *and* on the settings that produced the samples, so a
-    /// changed sample rate never silently reuses the wrong data. Detection
-    /// thresholds are deliberately excluded — those replay from cache, which
-    /// is the entire point.
-    private func cacheKey(for url: URL, settings: SamplingSettings) throws -> String {
+    private func samplesPath(for url: URL, settings: SamplingSettings) -> URL? {
+        guard let parts = try? identityParts(for: url, settings: settings) else { return nil }
+        return directory.appendingPathComponent("samples-\(hash(parts)).json")
+    }
+
+    private func readingsPath(
+        for url: URL,
+        sampling: SamplingSettings,
+        reading: ReadingSettings
+    ) -> URL? {
+        guard var parts = try? identityParts(for: url, settings: sampling) else { return nil }
+        parts.append(reading.numericOrder.rawValue)
+        parts.append(String(reading.sweepInterval))
+        parts.append(String(reading.bottomStripFraction))
+        return directory.appendingPathComponent("readings-\(hash(parts)).json")
+    }
+
+    /// Written to a temporary file and moved into place, so a crash or a full
+    /// disk leaves the old entry or none, never half of one.
+    private func write<T: Encodable>(_ entry: T, to path: URL) {
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        guard let data = try? JSONEncoder().encode(entry) else { return }
+        try? data.write(to: path, options: .atomic)
+    }
+
+    /// File identity plus the settings that produced the samples, so a changed
+    /// sample rate never silently reuses the wrong data. Detection thresholds
+    /// are deliberately excluded — those replay from cache, which is the
+    /// entire point. The format version is part of the stored entry, not the
+    /// key, so an old entry is found and rejected rather than left to pile up
+    /// unnoticed under a new name.
+    private func identityParts(for url: URL, settings: SamplingSettings) throws -> [String] {
         let values = try url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
         let size = values.fileSize ?? 0
         let modified = values.contentModificationDate?.timeIntervalSince1970 ?? 0
 
-        let identity = [
-            url.standardizedFileURL.path,
-            String(size),
-            String(format: "%.0f", modified),
-            String(settings.samplesPerSecond),
-            String(settings.analysisWidth),
-            String(settings.analysisHeight),
-        ].joined(separator: "|")
+        var parts: [String] = []
+        parts.append(url.standardizedFileURL.path)
+        parts.append(String(size))
+        parts.append(String(format: "%.0f", modified))
+        parts.append(String(settings.samplesPerSecond))
+        parts.append(String(settings.analysisWidth))
+        parts.append(String(settings.analysisHeight))
+        return parts
+    }
 
-        let digest = SHA256.hash(data: Data(identity.utf8))
+    private func hash(_ parts: [String]) -> String {
+        let digest = SHA256.hash(data: Data(parts.joined(separator: "|").utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 }

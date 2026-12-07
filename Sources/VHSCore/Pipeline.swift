@@ -105,14 +105,13 @@ public struct SplitterPipeline: Sendable {
         }
         let info = try await backend.probe(url)
 
-        // Samples and the timestamp sweep are the only expensive work, so both
-        // live behind the cache together.
+        // Samples and the timestamp sweep are the only expensive work. Each
+        // has its own cache entry, so having one never implies having the other.
         var samples: [FrameSample]
         var observations: [StampObservation]
 
-        if settings.useCache, let cached = cache.load(for: url, settings: settings.sampling) {
+        if settings.useCache, let cached = cache.loadSamples(for: url, settings: settings.sampling) {
             samples = cached.samples
-            observations = cached.observations.map { StampObservation(time: $0.time, stamp: $0.stamp) }
             progress(PipelineProgress(stage: .sampling, fraction: 1, detail: "cached"))
         } else {
             progress(PipelineProgress(stage: .sampling, fraction: 0, detail: nil))
@@ -124,23 +123,47 @@ public struct SplitterPipeline: Sendable {
                     progress(PipelineProgress(stage: .sampling, fraction: fraction, detail: nil))
                 }
             )
-
-            progress(PipelineProgress(stage: .scanningTimestamps, fraction: 0, detail: nil))
-            observations = try await sweepTimestamps(url: url, info: info, settings: settings)
-            progress(PipelineProgress(stage: .scanningTimestamps, fraction: 1, detail: nil))
-
             if settings.useCache {
-                cache.store(
-                    AnalysisCache.Entry(
+                cache.storeSamples(
+                    AnalysisCache.SamplesEntry(
                         samples: samples,
                         info: info,
-                        observations: observations.map {
-                            AnalysisCache.CachedObservation(time: $0.time, stamp: $0.stamp)
-                        },
                         samplingSettings: settings.sampling
                     ),
                     for: url,
                     settings: settings.sampling
+                )
+            }
+        }
+
+        let readingSettings = AnalysisCache.ReadingSettings(
+            numericOrder: settings.numericOrder,
+            sweepInterval: settings.clockSweepInterval,
+            bottomStripFraction: settings.bottomStripFraction
+        )
+        if settings.useCache,
+           let cached = cache.loadReadings(for: url, sampling: settings.sampling, reading: readingSettings) {
+            observations = cached.observations.map { StampObservation(time: $0.time, stamp: $0.stamp) }
+            progress(PipelineProgress(stage: .scanningTimestamps, fraction: 1, detail: "cached"))
+        } else {
+            progress(PipelineProgress(stage: .scanningTimestamps, fraction: 0, detail: nil))
+            observations = try await sweepTimestamps(url: url, info: info, settings: settings)
+            progress(PipelineProgress(stage: .scanningTimestamps, fraction: 1, detail: nil))
+            if settings.useCache {
+                var cachedObservations: [AnalysisCache.CachedObservation] = []
+                for observation in observations {
+                    cachedObservations.append(
+                        AnalysisCache.CachedObservation(time: observation.time, stamp: observation.stamp)
+                    )
+                }
+                cache.storeReadings(
+                    AnalysisCache.ReadingsEntry(
+                        observations: cachedObservations,
+                        readingSettings: readingSettings
+                    ),
+                    for: url,
+                    sampling: settings.sampling,
+                    reading: readingSettings
                 )
             }
         }

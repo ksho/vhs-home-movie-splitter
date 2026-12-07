@@ -70,16 +70,25 @@ final class PipelineTests: XCTestCase {
         observations.append(AnalysisCache.CachedObservation(time: 70, stamp: sixth))
         observations.append(AnalysisCache.CachedObservation(time: 80, stamp: sixthLater))
 
-        let entry = AnalysisCache.Entry(
+        var settings = PipelineSettings.default
+        let samplesEntry = AnalysisCache.SamplesEntry(
             samples: samples,
             info: info,
-            observations: observations,
             samplingSettings: sampling
         )
+        let readingSettings = AnalysisCache.ReadingSettings(
+            numericOrder: settings.numericOrder,
+            sweepInterval: settings.clockSweepInterval,
+            bottomStripFraction: settings.bottomStripFraction
+        )
+        let readingsEntry = AnalysisCache.ReadingsEntry(
+            observations: observations,
+            readingSettings: readingSettings
+        )
         let cache = AnalysisCache(directory: directory.appendingPathComponent("cache"))
-        cache.store(entry, for: url, settings: sampling)
+        cache.storeSamples(samplesEntry, for: url, settings: sampling)
+        cache.storeReadings(readingsEntry, for: url, sampling: sampling, reading: readingSettings)
 
-        var settings = PipelineSettings.default
         settings.useCache = true
         settings.applySuggestions = applying
         return try await SplitterPipeline(backend: backend, cache: cache).analyse(url: url, settings: settings)
