@@ -70,6 +70,10 @@ struct SyntheticTape {
         var includeAudio = true
         /// Uncompressed 16-bit audio instead of AAC. QuickTime movies only.
         var pcmAudio = false
+        /// Writes each picture frame's number across its top edge as sixteen
+        /// light or dark cells, so a decoded frame can be identified from its
+        /// pixels alone, whatever happened to its timestamps.
+        var stampFrameNumbers = false
         var container = Container.mp4
 
         init() {}
@@ -268,7 +272,7 @@ struct SyntheticTape {
                 var created: CVPixelBuffer?
                 CVPixelBufferPoolCreatePixelBuffer(nil, pool, &created)
                 guard let buffer = created else { throw Failure.writer("could not create a pixel buffer") }
-                fill(buffer, kind: frameKinds[frame], frame: frame, generator: &rng)
+                fill(buffer, kind: frameKinds[frame], frame: frame, stamp: options.stampFrameNumbers, generator: &rng)
                 let time = CMTime(value: CMTimeValue(frame), timescale: CMTimeScale(options.framesPerSecond))
                 guard adaptor.append(buffer, withPresentationTime: time) else {
                     throw Failure.writer("appending frame \(frame) failed: \(String(describing: writer.error))")
@@ -300,6 +304,35 @@ struct SyntheticTape {
         }
 
         return Output(url: url, duration: totalDuration, stretches: truth)
+    }
+
+    // MARK: - Frame numbers
+
+    private static let stampCells = 16
+    private static let stampHeight = 24
+
+    /// Reads back the number stamped on a decoded BGRA frame. Returns nil for
+    /// a buffer in another pixel format or one too small to hold the stamp.
+    static func frameNumber(in buffer: CVPixelBuffer) -> Int? {
+        guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA else { return nil }
+        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
+        let width = CVPixelBufferGetWidth(buffer)
+        let height = CVPixelBufferGetHeight(buffer)
+        guard width >= stampCells * 4, height >= stampHeight else { return nil }
+        let rowBytes = CVPixelBufferGetBytesPerRow(buffer)
+        let pixels = base.assumingMemoryBound(to: UInt8.self)
+
+        var number = 0
+        let y = stampHeight / 2
+        for cell in 0..<stampCells {
+            let x = (cell * 2 + 1) * width / (stampCells * 2)
+            // Green, the middle byte of a BGRA pixel.
+            let green = Int(pixels[y * rowBytes + x * 4 + 1])
+            if green > 130 { number |= 1 << cell }
+        }
+        return number
     }
 
     static func remove(_ output: Output) {
@@ -374,6 +407,7 @@ struct SyntheticTape {
         _ buffer: CVPixelBuffer,
         kind: Kind,
         frame: Int,
+        stamp: Bool,
         generator: inout SeededGenerator
     ) {
         CVPixelBufferLockBaseAddress(buffer, [])
@@ -395,8 +429,14 @@ struct SyntheticTape {
                 case .picture:
                     // Bars 20 pixels wide drifting 4 pixels a frame, over a
                     // gentle vertical ramp. Luma stays between 90 and 190.
-                    let bar = ((x + frame * 4) / 20) % 2 == 0 ? 90 : 160
-                    let value = UInt8(bar + y * 30 / height)
+                    let value: UInt8
+                    if stamp && y < stampHeight {
+                        let cell = min(stampCells - 1, x * stampCells / width)
+                        value = (frame >> cell) & 1 == 1 ? 220 : 40
+                    } else {
+                        let bar = ((x + frame * 4) / 20) % 2 == 0 ? 90 : 160
+                        value = UInt8(bar + y * 30 / height)
+                    }
                     blue = value
                     green = value
                     red = value

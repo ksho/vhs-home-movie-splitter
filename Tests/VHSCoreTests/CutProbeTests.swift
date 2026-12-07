@@ -21,8 +21,14 @@ final class CutProbeTests: XCTestCase {
     ) async throws {
         try await RunnerCapability.requireVideoEncoding()
 
+        var options = options
+        options.stampFrameNumbers = true
         let clip = try await SyntheticTape.write([.init(.picture, seconds: 12, tone: true)], options: options)
         addTeardownBlock { SyntheticTape.remove(clip) }
+
+        let outputs = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vhs-cutprobe-test-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: outputs) }
 
         let experiment = CutExperiment()
         let cuts = try await experiment.defaultCuts(source: clip.url, startAfter: 2, length: 4)
@@ -34,6 +40,7 @@ final class CutProbeTests: XCTestCase {
             label: label,
             cuts: cuts,
             containers: containers,
+            outputDirectory: outputs,
             log: { self.emit($0) }
         )
         XCTAssertEqual(results.count, cuts.count * containers.count * CutMethod.allCases.count)
@@ -42,6 +49,52 @@ final class CutProbeTests: XCTestCase {
         // and hold video.
         for result in results where result.succeeded {
             XCTAssertTrue(result.measured, "\(result.method.rawValue) wrote a file that could not be measured: \(result.line)")
+        }
+
+        // What each file really shows, read from the pictures themselves.
+        let fps = Double(options.framesPerSecond)
+        for result in results where result.succeeded {
+            guard let cut = cuts.first(where: { $0.label == result.cut }) else { continue }
+            let name = "\(label)-\(result.cut)-\(result.method.rawValue).\(result.container.rawValue)"
+            let shown = try await shownFrames(in: outputs.appendingPathComponent(name))
+            let firstWanted = Int((cut.start * fps).rounded())
+            let lastWanted = Int((cut.end * fps).rounded()) - 1
+
+            var numbers: [Int] = []
+            for frame in shown {
+                numbers.append(frame.number)
+            }
+            let present = Set(numbers)
+            var missing = 0
+            for wanted in firstWanted...lastWanted where !present.contains(wanted) {
+                missing += 1
+            }
+            var before = 0
+            var after = 0
+            var outOfOrder = 0
+            var previous = -1
+            for number in numbers {
+                if number < firstWanted { before += 1 }
+                if number > lastWanted { after += 1 }
+                if number != previous + 1 && previous >= 0 { outOfOrder += 1 }
+                previous = number
+            }
+            let firstTime = shown.first?.time ?? -1
+            let lastTime = shown.last?.time ?? -1
+
+            var line = "CUTPROBE|shown|\(label)|\(result.cut)|\(result.method.rawValue)|\(result.container.rawValue)"
+            line += "|wanted=\(firstWanted)...\(lastWanted)"
+            line += "|shown=\(numbers.first ?? -1)...\(numbers.last ?? -1)"
+            line += "|count=\(numbers.count)"
+            line += "|extra_before=\(before)|missing=\(missing)|extra_after=\(after)"
+            line += "|breaks_in_sequence=\(outOfOrder)"
+            line += "|first_time=\(CutExperiment.seconds(firstTime))|last_time=\(CutExperiment.seconds(lastTime))"
+            emit(line)
+
+            // Extra frames at the edges are tolerable; a missing one is not.
+            if result.method == .exportSession {
+                XCTAssertEqual(missing, 0, "\(name) does not show \(missing) of the frames asked for")
+            }
         }
 
         // Writing into the source's own container must work for some method.
@@ -53,6 +106,42 @@ final class CutProbeTests: XCTestCase {
                 "No method could cut \(cut.label) into \(sourceContainer.rawValue)"
             )
         }
+    }
+
+    private struct ShownFrame {
+        var time: Double
+        var number: Int
+    }
+
+    /// Decodes a file the way a player would and identifies every frame by
+    /// the number drawn on it.
+    private func shownFrames(in url: URL) async throws -> [ShownFrame] {
+        let asset = AVURLAsset(url: url)
+        let tracks = try await asset.loadTracks(withMediaType: .video)
+        guard let track = tracks.first else { return [] }
+        let frames = try Self.decode(asset: asset, track: track)
+        return frames.sorted { $0.time < $1.time }
+    }
+
+    // Blocking reads stay in a synchronous function.
+    private static func decode(asset: AVAsset, track: AVAssetTrack) throws -> [ShownFrame] {
+        let reader = try AVAssetReader(asset: asset)
+        let settings: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA),
+        ]
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
+        reader.add(output)
+        guard reader.startReading() else { return [] }
+
+        var frames: [ShownFrame] = []
+        while let buffer = output.copyNextSampleBuffer() {
+            guard let image = CMSampleBufferGetImageBuffer(buffer),
+                  let number = SyntheticTape.frameNumber(in: image)
+            else { continue }
+            let time = CMSampleBufferGetPresentationTimeStamp(buffer).seconds
+            frames.append(ShownFrame(time: time, number: number))
+        }
+        return frames
     }
 
     func testOneSecondKeyframesMP4() async throws {
