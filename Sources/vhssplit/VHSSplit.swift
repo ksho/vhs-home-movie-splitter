@@ -14,7 +14,7 @@ struct VHSSplit: AsyncParsableCommand {
         guessed defaults. Analysis is cached, so re-running detection with \
         different thresholds is instant.
         """,
-        subcommands: [Probe.self, Analyze.self, Plot.self, Split.self, ClearCache.self, CutProbe.self],
+        subcommands: [Probe.self, Analyze.self, Plot.self, Split.self, ClearCache.self, CutProbe.self, Eval.self],
         defaultSubcommand: Analyze.self
     )
 }
