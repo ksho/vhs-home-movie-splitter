@@ -88,8 +88,10 @@ final class TapeEditsTests: XCTestCase {
 
         XCTAssertEqual(segments.count, 2)
         XCTAssertEqual(segments[0].start, 0, accuracy: 1e-9)
-        XCTAssertLessThan(segments[0].start, 100)
-        XCTAssertGreaterThan(segments[0].end, 304)
+        // The first segment now runs straight through the rejected gap and
+        // on to the next one.
+        XCTAssertGreaterThan(segments[0].end, 104)
+        XCTAssertLessThan(segments[0].end, 304)
         XCTAssertTrue(edited.orphaned.isEmpty)
 
         // Only the other gap is still discarded blank.
