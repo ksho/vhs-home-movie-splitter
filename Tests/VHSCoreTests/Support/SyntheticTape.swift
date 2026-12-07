@@ -1,0 +1,413 @@
+import AVFoundation
+import CoreMedia
+import CoreVideo
+import Foundation
+
+/// Builds short clips that look, to the detector, like stretches of a tape.
+///
+/// A clip is written from a script of stretches (picture, black, snow, blue),
+/// each with or without a tone on the audio track. Nothing is committed to the
+/// repository: the footage is generated per test and deleted afterwards. The
+/// script is also the ground truth, so a test compares what the backend found
+/// against what was written, never against the backend's own output.
+///
+/// Encoding is H.264 through AVAssetWriter, which falls back to software when
+/// no hardware encoder exists. Callers should ask
+/// `RunnerCapability.requireVideoEncoding()` first.
+struct SyntheticTape {
+
+    enum Kind: Equatable {
+        /// Moving bars at mid brightness: busy enough to be neither black nor
+        /// flat, and calm enough not to be mistaken for snow.
+        case picture
+        /// Video black, about 16 of 255.
+        case black
+        /// Independent random luma for every pixel of every frame.
+        case snow
+        /// Solid saturated blue.
+        case blue
+    }
+
+    struct Stretch: Equatable {
+        var kind: Kind
+        var duration: Double
+        var tone: Bool
+
+        init(_ kind: Kind, seconds duration: Double, tone: Bool = false) {
+            self.kind = kind
+            self.duration = duration
+            self.tone = tone
+        }
+    }
+
+    enum Container {
+        case mp4
+        case mov
+
+        var fileType: AVFileType {
+            switch self {
+            case .mp4: return .mp4
+            case .mov: return .mov
+            }
+        }
+
+        var fileExtension: String {
+            switch self {
+            case .mp4: return "mp4"
+            case .mov: return "mov"
+            }
+        }
+    }
+
+    struct Options {
+        var width = 320
+        var height = 240
+        var framesPerSecond = 30
+        /// Distance between forced keyframes, in seconds.
+        var keyframeInterval = 1.0
+        /// Off by default so frames are stored in presentation order.
+        var allowFrameReordering = false
+        var includeAudio = true
+        var container = Container.mp4
+
+        init() {}
+    }
+
+    /// Where a stretch really starts and ends in the written clip.
+    struct Truth: Equatable {
+        var kind: Kind
+        var start: Double
+        var end: Double
+        var tone: Bool
+    }
+
+    struct Output {
+        var url: URL
+        var duration: Double
+        var stretches: [Truth]
+    }
+
+    enum Failure: Error, CustomStringConvertible {
+        case writer(String)
+
+        var description: String {
+            switch self {
+            case .writer(let detail): return "SyntheticTape: \(detail)"
+            }
+        }
+    }
+
+    static let audioSampleRate = 44_100
+    /// 440 Hz at about -12 dBFS.
+    private static let toneFrequency = 440.0
+    private static let toneAmplitude = 0.251
+
+    // MARK: - Writing
+
+    static func write(_ script: [Stretch], options: Options = Options()) async throws -> Output {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vhs-synthetic-\(UUID().uuidString).\(options.container.fileExtension)")
+
+        // Ground truth, and the kind of every frame.
+        var truth: [Truth] = []
+        var frameKinds: [Kind] = []
+        var cursor = 0.0
+        for stretch in script {
+            let end = cursor + stretch.duration
+            truth.append(Truth(kind: stretch.kind, start: cursor, end: end, tone: stretch.tone))
+            let firstFrame = Int((cursor * Double(options.framesPerSecond)).rounded())
+            let lastFrame = Int((end * Double(options.framesPerSecond)).rounded())
+            frameKinds.append(contentsOf: Array(repeating: stretch.kind, count: max(0, lastFrame - firstFrame)))
+            cursor = end
+        }
+        let totalDuration = cursor
+        let totalFrames = frameKinds.count
+        let totalAudioSamples = Int((totalDuration * Double(audioSampleRate)).rounded())
+        let fps = Double(options.framesPerSecond)
+
+        let writer: AVAssetWriter
+        do {
+            writer = try AVAssetWriter(outputURL: url, fileType: options.container.fileType)
+        } catch {
+            throw Failure.writer("could not create the writer: \(error)")
+        }
+
+        let videoSettings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: options.width,
+            AVVideoHeightKey: options.height,
+            AVVideoCompressionPropertiesKey: [
+                AVVideoMaxKeyFrameIntervalKey: max(1, Int((options.keyframeInterval * fps).rounded())),
+                AVVideoAllowFrameReorderingKey: options.allowFrameReordering,
+            ] as [String: Any],
+        ]
+        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
+        videoInput.expectsMediaDataInRealTime = false
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: videoInput,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: options.width,
+                kCVPixelBufferHeightKey as String: options.height,
+            ]
+        )
+        guard writer.canAdd(videoInput) else { throw Failure.writer("the writer refused the video input") }
+        writer.add(videoInput)
+
+        var audioInput: AVAssetWriterInput?
+        var audioFormat: CMAudioFormatDescription?
+        if options.includeAudio {
+            var description = AudioStreamBasicDescription(
+                mSampleRate: Double(audioSampleRate),
+                mFormatID: kAudioFormatLinearPCM,
+                mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+                mBytesPerPacket: 2,
+                mFramesPerPacket: 1,
+                mBytesPerFrame: 2,
+                mChannelsPerFrame: 1,
+                mBitsPerChannel: 16,
+                mReserved: 0
+            )
+            var format: CMAudioFormatDescription?
+            let status = CMAudioFormatDescriptionCreate(
+                allocator: kCFAllocatorDefault,
+                asbd: &description,
+                layoutSize: 0,
+                layout: nil,
+                magicCookieSize: 0,
+                magicCookie: nil,
+                extensions: nil,
+                formatDescriptionOut: &format
+            )
+            guard status == noErr, let format else {
+                throw Failure.writer("could not describe the audio format (\(status))")
+            }
+            audioFormat = format
+
+            let audioSettings: [String: Any] = [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVSampleRateKey: audioSampleRate,
+                AVNumberOfChannelsKey: 1,
+                AVEncoderBitRateKey: 64_000,
+            ]
+            let input = AVAssetWriterInput(
+                mediaType: .audio,
+                outputSettings: audioSettings,
+                sourceFormatHint: format
+            )
+            input.expectsMediaDataInRealTime = false
+            guard writer.canAdd(input) else { throw Failure.writer("the writer refused the AAC audio input") }
+            writer.add(input)
+            audioInput = input
+        }
+
+        guard writer.startWriting() else {
+            throw Failure.writer("startWriting failed: \(String(describing: writer.error))")
+        }
+        writer.startSession(atSourceTime: .zero)
+
+        var rng = SeededGenerator(seed: 0x5EED_CAFE_1992)
+        let audioChunk = 4_410
+        var frame = 0
+        var audioPosition = 0
+
+        // Whichever stream is further behind goes next, which is what keeps
+        // the writer's interleaving buffers from filling on one side.
+        while frame < totalFrames || (audioInput != nil && audioPosition < totalAudioSamples) {
+            let videoTime = frame < totalFrames ? Double(frame) / fps : Double.infinity
+            let audioTime = (audioInput != nil && audioPosition < totalAudioSamples)
+                ? Double(audioPosition) / Double(audioSampleRate)
+                : Double.infinity
+
+            if videoTime <= audioTime {
+                try await waitUntilReady(videoInput, writer: writer)
+                guard let pool = adaptor.pixelBufferPool else { throw Failure.writer("no pixel buffer pool") }
+                var created: CVPixelBuffer?
+                CVPixelBufferPoolCreatePixelBuffer(nil, pool, &created)
+                guard let buffer = created else { throw Failure.writer("could not create a pixel buffer") }
+                fill(buffer, kind: frameKinds[frame], frame: frame, generator: &rng)
+                let time = CMTime(value: CMTimeValue(frame), timescale: CMTimeScale(options.framesPerSecond))
+                guard adaptor.append(buffer, withPresentationTime: time) else {
+                    throw Failure.writer("appending frame \(frame) failed: \(String(describing: writer.error))")
+                }
+                frame += 1
+            } else if let audioInput, let audioFormat {
+                try await waitUntilReady(audioInput, writer: writer)
+                let count = min(audioChunk, totalAudioSamples - audioPosition)
+                let buffer = try audioBuffer(
+                    format: audioFormat,
+                    firstSample: audioPosition,
+                    count: count,
+                    truth: truth
+                )
+                guard audioInput.append(buffer) else {
+                    throw Failure.writer("appending audio failed: \(String(describing: writer.error))")
+                }
+                audioPosition += count
+            }
+        }
+
+        videoInput.markAsFinished()
+        audioInput?.markAsFinished()
+        writer.endSession(atSourceTime: CMTime(seconds: totalDuration, preferredTimescale: 600))
+        await writer.finishWriting()
+        guard writer.status == .completed else {
+            throw Failure.writer("the writer finished with status \(writer.status.rawValue): \(String(describing: writer.error))")
+        }
+
+        return Output(url: url, duration: totalDuration, stretches: truth)
+    }
+
+    static func remove(_ output: Output) {
+        try? FileManager.default.removeItem(at: output.url)
+    }
+
+    // MARK: - Waiting
+
+    private static func waitUntilReady(_ input: AVAssetWriterInput, writer: AVAssetWriter) async throws {
+        var waits = 0
+        while !input.isReadyForMoreMediaData {
+            if writer.status == .failed {
+                throw Failure.writer("the writer failed: \(String(describing: writer.error))")
+            }
+            try await Task.sleep(nanoseconds: 2_000_000)
+            waits += 1
+            if waits > 5_000 { throw Failure.writer("an input never became ready for more data") }
+        }
+    }
+
+    // MARK: - Audio
+
+    private static func audioBuffer(
+        format: CMAudioFormatDescription,
+        firstSample: Int,
+        count: Int,
+        truth: [Truth]
+    ) throws -> CMSampleBuffer {
+        var samples = [Int16](repeating: 0, count: count)
+        let rate = Double(audioSampleRate)
+        for index in 0..<count {
+            let position = firstSample + index
+            let time = Double(position) / rate
+            guard truth.contains(where: { $0.tone && time >= $0.start && time < $0.end }) else { continue }
+            let value = sin(2.0 * Double.pi * toneFrequency * Double(position) / rate) * toneAmplitude
+            samples[index] = Int16(value * 32_767.0)
+        }
+
+        let byteCount = count * MemoryLayout<Int16>.size
+        var block: CMBlockBuffer?
+        var status = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: byteCount,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: byteCount,
+            flags: kCMBlockBufferAssureMemoryNowFlag,
+            blockBufferOut: &block
+        )
+        guard status == kCMBlockBufferNoErr, let block else {
+            throw Failure.writer("could not allocate an audio block (\(status))")
+        }
+        status = samples.withUnsafeBytes { bytes in
+            CMBlockBufferReplaceDataBytes(
+                with: bytes.baseAddress!,
+                blockBuffer: block,
+                offsetIntoDestination: 0,
+                dataLength: byteCount
+            )
+        }
+        guard status == kCMBlockBufferNoErr else {
+            throw Failure.writer("could not fill an audio block (\(status))")
+        }
+
+        var sampleBuffer: CMSampleBuffer?
+        status = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: block,
+            formatDescription: format,
+            sampleCount: count,
+            presentationTimeStamp: CMTime(value: CMTimeValue(firstSample), timescale: CMTimeScale(audioSampleRate)),
+            packetDescriptions: nil,
+            sampleBufferOut: &sampleBuffer
+        )
+        guard status == noErr, let sampleBuffer else {
+            throw Failure.writer("could not create an audio sample buffer (\(status))")
+        }
+        return sampleBuffer
+    }
+
+    // MARK: - Pixels
+
+    private static func fill(
+        _ buffer: CVPixelBuffer,
+        kind: Kind,
+        frame: Int,
+        generator: inout SeededGenerator
+    ) {
+        CVPixelBufferLockBaseAddress(buffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return }
+        let width = CVPixelBufferGetWidth(buffer)
+        let height = CVPixelBufferGetHeight(buffer)
+        let rowBytes = CVPixelBufferGetBytesPerRow(buffer)
+        let pixels = base.assumingMemoryBound(to: UInt8.self)
+
+        for y in 0..<height {
+            let row = pixels + y * rowBytes
+            for x in 0..<width {
+                // BGRA order.
+                let blue: UInt8
+                let green: UInt8
+                let red: UInt8
+                switch kind {
+                case .picture:
+                    // Bars 20 pixels wide drifting 4 pixels a frame, over a
+                    // gentle vertical ramp. Luma stays between 90 and 190.
+                    let bar = ((x + frame * 4) / 20) % 2 == 0 ? 90 : 160
+                    let value = UInt8(bar + y * 30 / height)
+                    blue = value
+                    green = value
+                    red = value
+                case .black:
+                    blue = 16
+                    green = 16
+                    red = 16
+                case .snow:
+                    let value = UInt8(truncatingIfNeeded: generator.next() >> 56)
+                    blue = value
+                    green = value
+                    red = value
+                case .blue:
+                    blue = 255
+                    green = 0
+                    red = 0
+                }
+                let offset = x * 4
+                row[offset] = blue
+                row[offset + 1] = green
+                row[offset + 2] = red
+                row[offset + 3] = 255
+            }
+        }
+    }
+}
+
+/// SplitMix64: small, fast and fully determined by its seed, so a snow clip
+/// is identical on every run.
+struct SeededGenerator {
+    private var state: UInt64
+
+    init(seed: UInt64) {
+        state = seed
+    }
+
+    mutating func next() -> UInt64 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        return z ^ (z >> 31)
+    }
+}
