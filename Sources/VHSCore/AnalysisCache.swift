@@ -161,9 +161,12 @@ public struct AnalysisCache: Sendable {
     /// key, so an old entry is found and rejected rather than left to pile up
     /// unnoticed under a new name.
     private func identityParts(for url: URL, settings: SamplingSettings) throws -> [String] {
-        let values = try url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-        let size = values.fileSize ?? 0
-        let modified = values.contentModificationDate?.timeIntervalSince1970 ?? 0
+        // Asked of the file system each time. A URL remembers the size and
+        // date it last reported, so asking the URL would miss a file that
+        // changed while the same URL value was still in use.
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        let size = (attributes[.size] as? NSNumber)?.int64Value ?? 0
+        let modified = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
 
         var parts: [String] = []
         parts.append(url.standardizedFileURL.path)
