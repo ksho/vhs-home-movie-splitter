@@ -43,7 +43,7 @@ final class DateResolutionTests: XCTestCase {
         XCTAssertEqual(result?.stamp.minute, 34)
     }
 
-    // MARK: - Source precedence
+    // MARK: - Resolving a segment's date
 
     /// `08. Home Movies 7-6-90 - 12-12-90` — a whole cassette, not a recording.
     private let tapeSpan = FilenameDateRange(
@@ -51,68 +51,38 @@ final class DateResolutionTests: XCTestCase {
         end: PartialDate(year: 1990, month: 12, day: 12)
     )
 
-    func testBurnInBeatsTheLabel() {
+    func testConfirmedReadingInsideTheSpanDatesTheSegment() {
         let observations = [
             StampObservation(time: 0, stamp: BurnInStamp(year: 1990, month: 9, day: 3)),
             StampObservation(time: 10, stamp: BurnInStamp(year: 1990, month: 9, day: 3)),
         ]
-        let result = DateResolver.resolve(
-            observations: observations,
-            filenameRange: tapeSpan,
-            fileCreationDate: Date()
-        )
+        let result = DateResolver.resolve(observations: observations, filenameRange: tapeSpan)
         XCTAssertEqual(result?.source, .burnIn)
         XCTAssertEqual(result?.stamp.dateOnly, BurnInStamp(year: 1990, month: 9, day: 3))
     }
 
-    func testSingleDayLabelDatesTheRecording() {
+    func testSingleDayLabelWithoutAReadingYieldsNoDate() {
         let result = DateResolver.resolve(
             observations: [],
-            filenameRange: FilenameDateRange(start: PartialDate(year: 1994, month: 2, day: 19)),
-            fileCreationDate: Date()
+            filenameRange: FilenameDateRange(start: PartialDate(year: 1994, month: 2, day: 19))
         )
-        XCTAssertEqual(result?.source, .filename)
-        XCTAssertEqual(result?.stamp.dateOnly, BurnInStamp(year: 1994, month: 2, day: 19))
-        XCTAssertTrue(result?.source.isTrustworthy ?? false)
+        XCTAssertNil(result)
     }
 
-    func testSpanningLabelOnlyEstimates() {
-        // The label covers five months of tape, so its opening date orders the
-        // segments but cannot claim to date them.
-        let result = DateResolver.resolve(
-            observations: [],
-            filenameRange: tapeSpan,
-            fileCreationDate: Date()
-        )
-        XCTAssertEqual(result?.source, .filenameRange)
-        XCTAssertEqual(result?.stamp.dateOnly, BurnInStamp(year: 1990, month: 7, day: 6))
-        XCTAssertEqual(result?.source.marker, "est")
+    func testSpanningLabelWithoutAReadingYieldsNoDate() {
+        XCTAssertNil(DateResolver.resolve(observations: [], filenameRange: tapeSpan))
     }
 
-    func testMonthPrecisionLabelResolvesToTheFirst() {
-        let result = DateResolver.resolve(
-            observations: [],
-            filenameRange: FilenameDateRange(start: PartialDate(year: 2001, month: 12)),
-            fileCreationDate: nil
-        )
-        XCTAssertEqual(result?.source, .filenameRange)
-        XCTAssertEqual(result?.stamp.dateOnly, BurnInStamp(year: 2001, month: 12, day: 1))
+    func testNoLabelAndNoReadingYieldsNoDate() {
+        XCTAssertNil(DateResolver.resolve(observations: [], filenameRange: nil))
     }
 
-    func testFileDateIsTheLastResortAndIsMarkedAsAGuess() {
-        let result = DateResolver.resolve(
-            observations: [],
-            filenameRange: nil,
-            fileCreationDate: Date()
-        )
-        XCTAssertEqual(result?.source, .fileCreation)
-        XCTAssertEqual(result?.source.marker, "undated")
-    }
-
-    func testNothingAvailableYieldsNothing() {
-        XCTAssertNil(
-            DateResolver.resolve(observations: [], filenameRange: nil, fileCreationDate: nil)
-        )
+    func testTwoReadingsThatDisagreeYieldNoDate() {
+        let observations = [
+            StampObservation(time: 0, stamp: BurnInStamp(year: 1990, month: 9, day: 3)),
+            StampObservation(time: 10, stamp: BurnInStamp(year: 1990, month: 9, day: 4)),
+        ]
+        XCTAssertNil(DateResolver.resolve(observations: observations, filenameRange: tapeSpan))
     }
 
     // MARK: - The label as a validator
@@ -124,12 +94,36 @@ final class DateResolutionTests: XCTestCase {
             StampObservation(time: 0, stamp: BurnInStamp(year: 1996, month: 3, day: 2)),
             StampObservation(time: 10, stamp: BurnInStamp(year: 1996, month: 3, day: 2)),
         ]
-        let result = DateResolver.resolve(
-            observations: observations,
-            filenameRange: tapeSpan,
-            fileCreationDate: nil
+        XCTAssertNil(DateResolver.resolve(observations: observations, filenameRange: tapeSpan))
+    }
+
+    func testReadingJustOutsideTheSlackIsDiscarded() {
+        // 12-12-90 plus 45 days is 1991-01-26; the 27th is out.
+        let inside = BurnInStamp(year: 1991, month: 1, day: 26)
+        let outside = BurnInStamp(year: 1991, month: 1, day: 27)
+        let insideReadings = [
+            StampObservation(time: 0, stamp: inside),
+            StampObservation(time: 10, stamp: inside),
+        ]
+        let outsideReadings = [
+            StampObservation(time: 0, stamp: outside),
+            StampObservation(time: 10, stamp: outside),
+        ]
+        XCTAssertEqual(
+            DateResolver.resolve(observations: insideReadings, filenameRange: tapeSpan)?.stamp.dateOnly,
+            inside
         )
-        XCTAssertEqual(result?.source, .filenameRange)
+        XCTAssertNil(DateResolver.resolve(observations: outsideReadings, filenameRange: tapeSpan))
+    }
+
+    func testSingleDayLabelDiscardsReadingsLongAfterThatDay() {
+        let label = FilenameDateRange(start: PartialDate(year: 1994, month: 2, day: 19))
+        let late = BurnInStamp(year: 1996, month: 3, day: 2)
+        let observations = [
+            StampObservation(time: 0, stamp: late),
+            StampObservation(time: 10, stamp: late),
+        ]
+        XCTAssertNil(DateResolver.resolve(observations: observations, filenameRange: label))
     }
 
     func testMisreadsLoseToPlausibleReadings() {
@@ -141,8 +135,7 @@ final class DateResolutionTests: XCTestCase {
         ]
         let result = DateResolver.resolve(
             observations: observations,
-            filenameRange: tapeSpan,
-            fileCreationDate: nil
+            filenameRange: tapeSpan
         )
         XCTAssertEqual(result?.source, .burnIn)
         XCTAssertEqual(result?.stamp.dateOnly, BurnInStamp(year: 1990, month: 9, day: 3))

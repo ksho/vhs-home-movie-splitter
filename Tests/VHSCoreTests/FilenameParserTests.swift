@@ -21,8 +21,6 @@ final class FilenameParserTests: XCTestCase {
         XCTAssertEqual(result.range?.start, PartialDate(year: 1990, month: 7, day: 6))
         XCTAssertEqual(result.range?.end, PartialDate(year: 1990, month: 12, day: 12))
         XCTAssertNil(result.eventName)
-        // Crucially not a date for any single recording on the tape.
-        XCTAssertNil(result.stamp)
     }
 
     func testAndAsARangeSeparator() {
@@ -65,15 +63,13 @@ final class FilenameParserTests: XCTestCase {
         XCTAssertEqual(result.range?.start, PartialDate(year: 1990, month: 2, day: 24))
         XCTAssertNil(result.range?.end)
         XCTAssertTrue(result.range?.isOpenEnded ?? false)
-        // So it must not be mistaken for a tape holding a single day.
-        XCTAssertNil(result.stamp)
         XCTAssertNil(result.eventName)
     }
 
     func testSingleDayTapeWithAnEventName() {
         let result = parse("20A. Home Movies 2-19-94 only Alice Shouler's 60th Bday")
         XCTAssertEqual(result.tapeNumber, "20A")
-        XCTAssertEqual(result.stamp, BurnInStamp(year: 1994, month: 2, day: 19))
+        XCTAssertEqual(result.range?.start.exactStamp, BurnInStamp(year: 1994, month: 2, day: 19))
         XCTAssertFalse(result.range?.isOpenEnded ?? true)
         // "only" is a qualifier on the date, not part of the name.
         XCTAssertEqual(result.eventName, "Alice Shouler's 60th Bday")
@@ -84,13 +80,12 @@ final class FilenameParserTests: XCTestCase {
         XCTAssertEqual(result.tapeNumber, "35")
         XCTAssertEqual(result.range?.start, PartialDate(year: 2001, month: 12))
         XCTAssertEqual(result.eventName, "St Patrick's Christmas Show")
-        // Month precision cannot date a recording.
-        XCTAssertNil(result.stamp)
+        XCTAssertNil(result.range?.start.day)
     }
 
     func testTwoDigitYearAfterTwoThousand() {
         let result = parse("36. Home Movies Tom's Bicycle Accident 4-3-02")
-        XCTAssertEqual(result.stamp, BurnInStamp(year: 2002, month: 4, day: 3))
+        XCTAssertEqual(result.range?.start.exactStamp, BurnInStamp(year: 2002, month: 4, day: 3))
         XCTAssertEqual(result.eventName, "Tom's Bicycle Accident")
     }
 
@@ -161,31 +156,31 @@ final class FilenameParserTests: XCTestCase {
 
     func testISODate() {
         let result = parse("1992-04-05 Marching Band")
-        XCTAssertEqual(result.stamp, BurnInStamp(year: 1992, month: 4, day: 5))
+        XCTAssertEqual(result.range?.start.exactStamp, BurnInStamp(year: 1992, month: 4, day: 5))
         XCTAssertEqual(result.eventName, "Marching Band")
     }
 
     func testCompactISODate() {
-        XCTAssertEqual(parse("19920405_band").stamp, BurnInStamp(year: 1992, month: 4, day: 5))
+        XCTAssertEqual(parse("19920405_band").range?.start.exactStamp, BurnInStamp(year: 1992, month: 4, day: 5))
     }
 
     func testTextMonthDate() {
         let result = parse("Apr 5 1992 band")
-        XCTAssertEqual(result.stamp, BurnInStamp(year: 1992, month: 4, day: 5))
+        XCTAssertEqual(result.range?.start.exactStamp, BurnInStamp(year: 1992, month: 4, day: 5))
         XCTAssertEqual(result.eventName, "band")
     }
 
     func testDayOverTwelveDisambiguatesOrder() {
         XCTAssertEqual(
-            parse("25-12-1991 Christmas").stamp,
+            parse("25-12-1991 Christmas").range?.start.exactStamp,
             BurnInStamp(year: 1991, month: 12, day: 25)
         )
     }
 
     func testAmbiguousNumericDateFollowsConfiguredOrder() {
-        XCTAssertEqual(parse("04-05-1992").stamp, BurnInStamp(year: 1992, month: 4, day: 5))
+        XCTAssertEqual(parse("04-05-1992").range?.start.exactStamp, BurnInStamp(year: 1992, month: 4, day: 5))
         XCTAssertEqual(
-            parse("04-05-1992", dayFirst: true).stamp,
+            parse("04-05-1992", dayFirst: true).range?.start.exactStamp,
             BurnInStamp(year: 1992, month: 5, day: 4)
         )
     }
@@ -193,7 +188,7 @@ final class FilenameParserTests: XCTestCase {
     func testDateSurroundedByUnderscores() {
         // Underscores are word characters, so a naive \b boundary never fires.
         let result = parse("vhs_1992-06-14_Graduation")
-        XCTAssertEqual(result.stamp, BurnInStamp(year: 1992, month: 6, day: 14))
+        XCTAssertEqual(result.range?.start.exactStamp, BurnInStamp(year: 1992, month: 6, day: 14))
         XCTAssertEqual(result.eventName, "Graduation")
     }
 
@@ -210,7 +205,7 @@ final class FilenameParserTests: XCTestCase {
     func testDayValueIsNotMistakenForAYear() {
         // `12-25` must not read as December 2025 — the month-year form only
         // applies when the trailing value cannot be a day.
-        XCTAssertEqual(parse("12-25-91 Party").stamp, BurnInStamp(year: 1991, month: 12, day: 25))
+        XCTAssertEqual(parse("12-25-91 Party").range?.start.exactStamp, BurnInStamp(year: 1991, month: 12, day: 25))
     }
 
     // MARK: - Event names

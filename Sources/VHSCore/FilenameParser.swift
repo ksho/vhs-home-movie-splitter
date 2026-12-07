@@ -18,10 +18,6 @@ public struct ParsedFilename: Equatable, Sendable {
         self.range = range
         self.eventName = eventName
     }
-
-    /// The one case where a filename dates a recording rather than bounding
-    /// it: a label naming a single exact day.
-    public var stamp: BurnInStamp? { range?.singleExactDate }
 }
 
 /// Recovers catalogue number, date span and event name from a source filename.

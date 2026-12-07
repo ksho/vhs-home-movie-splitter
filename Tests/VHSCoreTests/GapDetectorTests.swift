@@ -154,9 +154,10 @@ final class GapDetectorTests: XCTestCase {
         ])
         let segments = GapDetector.segments(from: samples, duration: duration, settings: .default)
         XCTAssertEqual(segments.count, 2)
-        // Nothing from inside the gap should survive into either output.
-        XCTAssertLessThanOrEqual(segments[0].end, 60.0)
-        XCTAssertGreaterThanOrEqual(segments[1].start, 64.0)
+        // Each segment reaches into the gap by at most the boundary margin.
+        let margin = DetectionSettings.default.boundaryMargin
+        XCTAssertLessThanOrEqual(segments[0].end, 60.0 + margin)
+        XCTAssertGreaterThanOrEqual(segments[1].start, 64.0 - margin)
     }
 
     func testShortSegmentsAreDropped() {

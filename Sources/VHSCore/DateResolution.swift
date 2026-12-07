@@ -35,35 +35,17 @@ public enum DateResolver {
         return observations.filter { range.contains($0.stamp) }
     }
 
-    /// Picks the best available date for one segment.
+    /// The date for one segment: the day most readings agree on, among
+    /// readings the tape label allows. Nil when nothing was confirmed.
     ///
-    /// Burn-in beats an exact filename date beats a range's opening date beats
-    /// the file's own timestamp — the order in which they are actually
-    /// evidence of when the recording happened.
-    ///
-    /// The range case matters most in practice. `7-6-90 - 12-12-90` covers a
-    /// whole cassette, so it dates no single recording on it; the opening date
-    /// is used to keep things sorted and ordered, and marked `est` so it never
-    /// passes for a reading.
+    /// Dates are never guessed. A label, however precise, says nothing about
+    /// which day a particular recording was made, and neither does the file's
+    /// own timestamp.
     public static func resolve(
         observations: [StampObservation],
-        filenameRange: FilenameDateRange?,
-        fileCreationDate: Date?
+        filenameRange: FilenameDateRange?
     ) -> DatedStamp? {
-        if let voted = vote(on: plausible(observations, within: filenameRange)) {
-            return voted
-        }
-        if let exact = filenameRange?.singleExactDate {
-            return DatedStamp(stamp: exact, source: .filename, confidence: 1.0)
-        }
-        if let filenameRange {
-            return DatedStamp(
-                stamp: filenameRange.start.earliest,
-                source: .filenameRange,
-                confidence: 0.5
-            )
-        }
-        return SegmentNamer.fallbackStamp(from: fileCreationDate)
+        vote(on: plausible(observations, within: filenameRange))
     }
 
     /// Modal date across the sampled frames, with the clock from the earliest

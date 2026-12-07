@@ -85,45 +85,13 @@ public struct BurnInStamp: Codable, Equatable, Hashable, Sendable {
     }
 }
 
-/// Where a date came from. Ranked — when several sources disagree, the
-/// lowest `rank` wins.
+/// Where a date came from. Only a reading off the picture, or a date typed in
+/// by a person, ever names a segment; nothing is inferred.
 public enum DateSource: String, Codable, Sendable {
-    /// OCR'd off the picture. Most trustworthy: it is what the camera recorded.
+    /// OCR'd off the picture: what the camera recorded.
     case burnIn
-    /// A single exact date parsed out of the source filename.
-    case filename
-    /// The opening date of a range written on the filename — `7-6-90 - 12-12-90`
-    /// describes a whole tape, so for any one recording it is a bound, not a
-    /// date.
-    case filenameRange
-    /// The source file's own creation date. A guess, and marked as one.
-    case fileCreation
     /// Typed in during review.
     case manual
-
-    public var rank: Int {
-        switch self {
-        case .manual: return 0
-        case .burnIn: return 1
-        case .filename: return 2
-        case .filenameRange: return 3
-        case .fileCreation: return 4
-        }
-    }
-
-    /// Whether a date from this source can stand unqualified in a filename.
-    public var isTrustworthy: Bool {
-        marker == nil
-    }
-
-    /// Suffix appended to a filename so a guess never passes for a reading.
-    public var marker: String? {
-        switch self {
-        case .manual, .burnIn, .filename: return nil
-        case .filenameRange: return "est"
-        case .fileCreation: return "undated"
-        }
-    }
 }
 
 /// A date that may be missing its day, or its day and month.
@@ -188,14 +156,6 @@ public struct FilenameDateRange: Codable, Equatable, Sendable {
         self.isOpenEnded = isOpenEnded
     }
 
-    /// A single exact date, when the label named one rather than a span.
-    ///
-    /// `12-25-93 -` does not qualify: it says when the tape *began*, not what
-    /// is on the rest of it.
-    public var singleExactDate: BurnInStamp? {
-        (end == nil && !isOpenEnded) ? start.exactStamp : nil
-    }
-
     public var label: String {
         if let end { return "\(start.label) … \(end.label)" }
         if isOpenEnded { return "\(start.label) … ?" }
@@ -210,8 +170,11 @@ public struct FilenameDateRange: Codable, Equatable, Sendable {
     public func contains(_ stamp: BurnInStamp, slackDays: Int = 45) -> Bool {
         let day = stamp.dayNumber
         if day < start.earliest.dayNumber - slackDays { return false }
-        guard let end else { return true }
-        return day <= end.latest.dayNumber + slackDays
+        // A label naming one date bounds the tape at that date; only a label
+        // that trails off has no upper bound.
+        let upper: PartialDate? = end ?? (isOpenEnded ? nil : start)
+        guard let upper else { return true }
+        return day <= upper.latest.dayNumber + slackDays
     }
 }
 
@@ -293,10 +256,9 @@ public struct Segment: Codable, Equatable, Identifiable, Sendable {
     public var end: Double
     public var startReason: BoundaryReason
     public var endReason: BoundaryReason
-    /// Best known date, once resolution has run. Nil until then.
+    /// Date confirmed from a burned-in reading (or typed in), once resolution
+    /// has run. Nil when none was confirmed.
     public var date: DatedStamp?
-    /// Event name, usually inherited from the source filename.
-    public var eventName: String?
     /// Cleared in the review UI to skip a segment on export.
     public var isEnabled: Bool
 
@@ -307,7 +269,6 @@ public struct Segment: Codable, Equatable, Identifiable, Sendable {
         startReason: BoundaryReason,
         endReason: BoundaryReason,
         date: DatedStamp? = nil,
-        eventName: String? = nil,
         isEnabled: Bool = true
     ) {
         self.id = id
@@ -316,7 +277,6 @@ public struct Segment: Codable, Equatable, Identifiable, Sendable {
         self.startReason = startReason
         self.endReason = endReason
         self.date = date
-        self.eventName = eventName
         self.isEnabled = isEnabled
     }
 
@@ -363,8 +323,6 @@ public struct TapeAnalysis: Codable, Sendable {
     public var info: MediaInfo
     public var samples: [FrameSample]
     public var segments: [Segment]
-    /// Event name parsed from the source filename, offered to every segment.
-    public var tapeEventName: String?
     /// Catalogue number from the filename — `07`, `20A`.
     public var tapeNumber: String?
     /// The span the label claims the tape covers. Bounds every date on it.
@@ -380,7 +338,6 @@ public struct TapeAnalysis: Codable, Sendable {
         info: MediaInfo,
         samples: [FrameSample],
         segments: [Segment],
-        tapeEventName: String? = nil,
         tapeNumber: String? = nil,
         dateRange: FilenameDateRange? = nil,
         suggestedCuts: [SuggestedCut] = [],
@@ -390,7 +347,6 @@ public struct TapeAnalysis: Codable, Sendable {
         self.info = info
         self.samples = samples
         self.segments = segments
-        self.tapeEventName = tapeEventName
         self.tapeNumber = tapeNumber
         self.dateRange = dateRange
         self.suggestedCuts = suggestedCuts

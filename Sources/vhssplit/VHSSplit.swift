@@ -54,16 +54,12 @@ struct DetectionOptions: ParsableArguments {
 
     var pipelineSettings: PipelineSettings {
         var settings = PipelineSettings.default
-        settings.detection = DetectionSettings(
-            blackLumaThreshold: blackLuma,
-            blackStdDevCeiling: blackFlatness,
-            noiseStdDevThreshold: noiseDeviation,
-            noiseTemporalDeltaThreshold: noiseDelta,
-            minGapDuration: minGap,
-            minSegmentDuration: minSegment,
-            segmentPadding: DetectionSettings.default.segmentPadding,
-            clockJumpToleranceMinutes: DetectionSettings.default.clockJumpToleranceMinutes
-        )
+        settings.detection.blackLumaThreshold = blackLuma
+        settings.detection.blackStdDevCeiling = blackFlatness
+        settings.detection.noiseStdDevThreshold = noiseDeviation
+        settings.detection.noiseTemporalDeltaThreshold = noiseDelta
+        settings.detection.minGapDuration = minGap
+        settings.detection.minSegmentDuration = minSegment
         settings.sampling = SamplingSettings(
             samplesPerSecond: sampleRate,
             analysisWidth: SamplingSettings.default.analysisWidth,
@@ -292,11 +288,7 @@ struct Split: AsyncParsableCommand {
                 isDirectory: true
             )
 
-        let names = SegmentNamer().filenames(
-            for: analysis.segments.filter(\.isEnabled),
-            fileExtension: analysis.info.passthroughFileExtension,
-            fallbackDate: analysis.info.creationDate
-        )
+        let names = SegmentNamer().outputFilenames(for: analysis, in: directory)
 
         print("\nOutput directory: \(directory.path)")
         for name in names { print("  \(name)") }
@@ -349,9 +341,6 @@ func printSegmentTable(_ analysis: TapeAnalysis) {
         // against, so a wrong label explains a lot of wrong dates.
         print("Label span: \(range.label)")
     }
-    if let event = analysis.tapeEventName {
-        print("Event name from filename: \(event)")
-    }
     print("")
     print("  #  start       end         length    date         src        why")
     print("  -  ----------  ----------  --------  -----------  ---------  ----------------")
@@ -359,13 +348,9 @@ func printSegmentTable(_ analysis: TapeAnalysis) {
     for (index, segment) in analysis.segments.enumerated() {
         let date = segment.date
         let dateText = date?.stamp.isoDate ?? "—"
-        // A trailing `~` marks a date that was inferred rather than read.
         let sourceText: String
         switch date?.source {
         case .burnIn: sourceText = "burn-in"
-        case .filename: sourceText = "filename"
-        case .filenameRange: sourceText = "label ~"
-        case .fileCreation: sourceText = "file ~"
         case .manual: sourceText = "manual"
         case nil: sourceText = "none"
         }

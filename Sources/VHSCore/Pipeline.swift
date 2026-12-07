@@ -167,7 +167,6 @@ public struct SplitterPipeline: Sendable {
         segments = try await assignDates(
             to: segments,
             url: url,
-            info: info,
             sweepObservations: observations,
             parsedName: parsedName,
             settings: settings,
@@ -181,7 +180,6 @@ public struct SplitterPipeline: Sendable {
             info: info,
             samples: samples,
             segments: segments,
-            tapeEventName: parsedName.eventName,
             tapeNumber: parsedName.tapeNumber,
             dateRange: parsedName.range
         )
@@ -208,7 +206,6 @@ public struct SplitterPipeline: Sendable {
     private func assignDates(
         to segments: [Segment],
         url: URL,
-        info: MediaInfo,
         sweepObservations: [StampObservation],
         parsedName: ParsedFilename,
         settings: PipelineSettings,
@@ -243,10 +240,8 @@ public struct SplitterPipeline: Sendable {
             var copy = segment
             copy.date = DateResolver.resolve(
                 observations: observations,
-                filenameRange: parsedName.range,
-                fileCreationDate: info.creationDate
+                filenameRange: parsedName.range
             )
-            copy.eventName = parsedName.eventName
             updated.append(copy)
 
             progress(Double(index + 1) / Double(segments.count))
@@ -270,11 +265,7 @@ public struct SplitterPipeline: Sendable {
         let segments = analysis.segments.filter(\.isEnabled)
         guard !segments.isEmpty else { return [] }
 
-        let names = namer.filenames(
-            for: segments,
-            fileExtension: analysis.info.passthroughFileExtension,
-            fallbackDate: analysis.info.creationDate
-        )
+        let names = namer.outputFilenames(for: analysis, in: directory)
 
         let counter = ProgressCounter(total: segments.count) { fraction in
             progress(PipelineProgress(stage: .exporting, fraction: fraction, detail: nil))

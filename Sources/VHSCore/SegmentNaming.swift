@@ -48,12 +48,25 @@ public struct SegmentNamer {
         return results
     }
 
+    /// The names a tape's enabled segments will be written under in
+    /// `directory`. Both the dry run and the real export call this, so the
+    /// two cannot disagree. The folder is read once, so a file already there
+    /// is never overwritten; a folder that does not exist yet is empty.
+    public func outputFilenames(for analysis: TapeAnalysis, in directory: URL) -> [String] {
+        let existing = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        return filenames(
+            for: analysis.segments.filter(\.isEnabled),
+            fileExtension: analysis.info.passthroughFileExtension,
+            sourceName: analysis.sourceURL.deletingPathExtension().lastPathComponent,
+            avoiding: Set(existing)
+        )
+    }
+
     /// The segment's date, if it is one that was read rather than inferred.
     public static func readDate(of segment: Segment) -> BurnInStamp? {
         guard let date = segment.date else { return nil }
         switch date.source {
         case .burnIn, .manual: return date.stamp
-        case .filename, .filenameRange, .fileCreation: return nil
         }
     }
 
