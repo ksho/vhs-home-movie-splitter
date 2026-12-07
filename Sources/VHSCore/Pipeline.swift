@@ -329,24 +329,38 @@ public struct SplitterPipeline: Sendable {
         for result in results {
             let segment = result.segment
             let stamp = segment.date?.stamp
-            let fields = [
-                result.outputURL.lastPathComponent,
-                analysis.sourceURL.lastPathComponent,
-                analysis.tapeNumber ?? "",
-                // Kept alongside every row: it is what any burned-in reading
-                // was checked against, so a wrong label explains a wrong date.
-                analysis.dateRange?.label ?? "",
-                String(format: "%.3f", segment.start),
-                String(format: "%.3f", segment.end),
-                String(format: "%.3f", segment.duration),
-                stamp?.isoDate ?? "",
-                stamp.flatMap { s in s.hour.map { String(format: "%02d:%02d", $0, s.minute ?? 0) } } ?? "",
-                segment.date?.source.rawValue ?? "",
-                segment.date.map { String(format: "%.2f", $0.confidence) } ?? "",
-                segment.startReason.rawValue,
-                segment.endReason.rawValue,
-                result.succeeded ? "ok" : "failed: \(result.errorDescription ?? "unknown")",
-            ]
+            // Each value is named and typed on its own line: one large array
+            // literal of mixed optional expressions is too slow to type-check.
+            let seconds: (Double) -> String = { String(format: "%.3f", $0) }
+            var time = ""
+            if let stamp, let hour = stamp.hour {
+                time = String(format: "%02d:%02d", hour, stamp.minute ?? 0)
+            }
+            var confidence = ""
+            if let date = segment.date {
+                confidence = String(format: "%.2f", date.confidence)
+            }
+            let status: String = result.succeeded
+                ? "ok"
+                : "failed: \(result.errorDescription ?? "unknown")"
+
+            var fields: [String] = []
+            fields.append(result.outputURL.lastPathComponent)
+            fields.append(analysis.sourceURL.lastPathComponent)
+            fields.append(analysis.tapeNumber ?? "")
+            // Kept alongside every row: it is what any burned-in reading
+            // was checked against, so a wrong label explains a wrong date.
+            fields.append(analysis.dateRange?.label ?? "")
+            fields.append(seconds(segment.start))
+            fields.append(seconds(segment.end))
+            fields.append(seconds(segment.duration))
+            fields.append(stamp?.isoDate ?? "")
+            fields.append(time)
+            fields.append(segment.date?.source.rawValue ?? "")
+            fields.append(confidence)
+            fields.append(segment.startReason.rawValue)
+            fields.append(segment.endReason.rawValue)
+            fields.append(status)
             rows.append(fields.map(csvEscaped).joined(separator: ","))
         }
 
