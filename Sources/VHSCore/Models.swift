@@ -261,6 +261,9 @@ public struct Segment: Codable, Equatable, Identifiable, Sendable {
     public var date: DatedStamp?
     /// Cleared in the review UI to skip a segment on export.
     public var isEnabled: Bool
+    /// Shorter than the short-clip threshold. Still exported by default; the
+    /// flag only asks for a second look.
+    public var isShort: Bool
 
     public init(
         id: UUID = UUID(),
@@ -269,7 +272,8 @@ public struct Segment: Codable, Equatable, Identifiable, Sendable {
         startReason: BoundaryReason,
         endReason: BoundaryReason,
         date: DatedStamp? = nil,
-        isEnabled: Bool = true
+        isEnabled: Bool = true,
+        isShort: Bool = false
     ) {
         self.id = id
         self.start = start
@@ -278,6 +282,7 @@ public struct Segment: Codable, Equatable, Identifiable, Sendable {
         self.endReason = endReason
         self.date = date
         self.isEnabled = isEnabled
+        self.isShort = isShort
     }
 
     public var duration: Double { end - start }
@@ -329,9 +334,13 @@ public struct TapeAnalysis: Codable, Sendable {
     public var dateRange: FilenameDateRange?
     /// Possible boundaries that were not cut automatically.
     public var suggestedCuts: [SuggestedCut]
-    /// Stretches of picture too short to count as a recording. Not exported,
-    /// but kept visible so nothing disappears without being seen.
-    public var setAside: [Segment]
+    /// The blank stretches found between recordings. Kept so discarded blank
+    /// can be reported, and so suggestions can be applied without detecting
+    /// again.
+    public var gaps: [Gap]
+    /// Stretches the samples say nothing about. They are never treated as
+    /// blank, and any of them means the tape was not fully analysed.
+    public var holes: [TimeRange]
 
     public init(
         sourceURL: URL,
@@ -341,7 +350,8 @@ public struct TapeAnalysis: Codable, Sendable {
         tapeNumber: String? = nil,
         dateRange: FilenameDateRange? = nil,
         suggestedCuts: [SuggestedCut] = [],
-        setAside: [Segment] = []
+        gaps: [Gap] = [],
+        holes: [TimeRange] = []
     ) {
         self.sourceURL = sourceURL
         self.info = info
@@ -350,9 +360,18 @@ public struct TapeAnalysis: Codable, Sendable {
         self.tapeNumber = tapeNumber
         self.dateRange = dateRange
         self.suggestedCuts = suggestedCuts
-        self.setAside = setAside
+        self.gaps = gaps
+        self.holes = holes
     }
-}
+
+    /// True when some of the file could not be analysed.
+    public var isIncomplete: Bool { !holes.isEmpty }
+
+    /// Where every second of the file went, measured against the file's own
+    /// duration rather than the last sample.
+    public var ledger: CoverageLedger {
+        CoverageLedger.build(duration: info.duration, segments: segments, gaps: gaps, holes: holes)
+    }}
 
 public enum VHSError: LocalizedError {
     case unreadableAsset(URL, String)

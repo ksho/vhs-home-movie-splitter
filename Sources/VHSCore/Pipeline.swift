@@ -155,10 +155,21 @@ public struct SplitterPipeline: Sendable {
             from: credible,
             toleranceMinutes: settings.detection.clockJumpToleranceMinutes
         )
-        var segments = GapDetector.segments(
-            from: samples,
+        let gaps = GapDetector.findGaps(
+            in: samples,
+            settings: settings.detection,
+            duration: info.duration
+        )
+        let holes = GapDetector.findHoles(
+            in: samples,
             duration: info.duration,
-            clockBoundaries: clockBoundaries,
+            settings: settings.detection
+        )
+        let clockCuts: [SuggestedCut] = clockBoundaries.map { SuggestedCut(time: $0, reason: .clockJump) }
+        var segments = GapDetector.partition(
+            gaps: gaps,
+            duration: info.duration,
+            acceptedCuts: clockCuts,
             settings: settings.detection
         )
         progress(PipelineProgress(stage: .detecting, fraction: 1, detail: "\(segments.count) segments"))
@@ -181,7 +192,9 @@ public struct SplitterPipeline: Sendable {
             samples: samples,
             segments: segments,
             tapeNumber: parsedName.tapeNumber,
-            dateRange: parsedName.range
+            dateRange: parsedName.range,
+            gaps: gaps,
+            holes: holes
         )
     }
 

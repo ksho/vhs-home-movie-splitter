@@ -39,6 +39,24 @@ final class GapDetectorTests: XCTestCase {
         return (samples, time)
     }
 
+    /// Detects gaps and holes, partitions, and asserts the ledger accounts for
+    /// every second exactly once.
+    private func assertLedgerTiles(
+        samples: [FrameSample],
+        duration: Double,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        let settings = DetectionSettings.default
+        let gaps = GapDetector.findGaps(in: samples, settings: settings, duration: duration)
+        let holes = GapDetector.findHoles(in: samples, duration: duration, settings: settings)
+        let segments = GapDetector.partition(gaps: gaps, duration: duration, settings: settings)
+        let ledger = CoverageLedger.build(duration: duration, segments: segments, gaps: gaps, holes: holes)
+        let report = ledger.check()
+        XCTAssertTrue(report.uncovered.isEmpty, "uncovered: \(report.uncovered)", file: file, line: line)
+        XCTAssertTrue(report.doublyCovered.isEmpty, "doubly covered: \(report.doublyCovered)", file: file, line: line)
+    }
+
     // MARK: - Classification
 
     func testClassification() {
@@ -144,6 +162,7 @@ final class GapDetectorTests: XCTestCase {
         XCTAssertEqual(segments[1].endReason, .endOfTape)
         XCTAssertEqual(segments[0].duration, 60, accuracy: 1.0)
         XCTAssertEqual(segments[1].duration, 60, accuracy: 1.0)
+        assertLedgerTiles(samples: samples, duration: duration)
     }
 
     func testGapContentIsExcludedFromBothSegments() {
@@ -160,16 +179,83 @@ final class GapDetectorTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(segments[1].start, 64.0 - margin)
     }
 
-    func testShortSegmentsAreDropped() {
-        // Ten seconds of junk between recordings is not a recording.
+    func testShortStretchBetweenGapsIsKeptAndFlaggedShort() {
+        // A 12-second clip between two snow gaps is still footage.
         let (samples, duration) = tape([
-            Run(look: Look.content, seconds: 10),
-            Run(look: Look.black, seconds: 3),
+            Run(look: Look.content, seconds: 60),
+            Run(look: Look.snow, seconds: 3),
+            Run(look: Look.content, seconds: 12),
+            Run(look: Look.snow, seconds: 3),
             Run(look: Look.content, seconds: 60),
         ])
         let segments = GapDetector.segments(from: samples, duration: duration, settings: .default)
+        XCTAssertEqual(segments.count, 3)
+        XCTAssertTrue(segments[1].isShort)
+        XCTAssertTrue(segments[1].isEnabled)
+        XCTAssertEqual(segments[1].duration, 13, accuracy: 1.0)
+        XCTAssertFalse(segments[0].isShort)
+        XCTAssertFalse(segments[2].isShort)
+        assertLedgerTiles(samples: samples, duration: duration)
+    }
+
+    func testLessThanASecondOfPictureBetweenGapsIsNotDropped() {
+        let first = Gap(start: 10, end: 20, kind: .black)
+        let second = Gap(start: 20.8, end: 30, kind: .black)
+        let segments = GapDetector.partition(
+            gaps: [first, second],
+            duration: 60,
+            settings: .default
+        )
+        XCTAssertEqual(segments.count, 3)
+        XCTAssertTrue(segments[1].isShort)
+        XCTAssertEqual(segments[1].start, 19.5, accuracy: 0.001)
+        XCTAssertEqual(segments[1].end, 21.3, accuracy: 0.001)
+    }
+
+    func testLeadingAndTrailingBlankMakeNoSegments() {
+        let gaps = [
+            Gap(start: 0, end: 5, kind: .black),
+            Gap(start: 65, end: 70, kind: .noise),
+        ]
+        let segments = GapDetector.partition(gaps: gaps, duration: 70, settings: .default)
         XCTAssertEqual(segments.count, 1)
-        XCTAssertEqual(segments[0].duration, 60, accuracy: 1.0)
+        XCTAssertEqual(segments[0].start, 4.5, accuracy: 0.001)
+        XCTAssertEqual(segments[0].end, 65.5, accuracy: 0.001)
+        XCTAssertEqual(segments[0].startReason, .blackGap)
+        XCTAssertEqual(segments[0].endReason, .noiseGap)
+    }
+
+    func testBlankReachingTheEndOfTheFileExtendsPastTheLastSample() {
+        // The last sample sits half a second before the end of the file.
+        let (samples, duration) = tape([
+            Run(look: Look.content, seconds: 60),
+            Run(look: Look.black, seconds: 5),
+        ])
+        let gaps = GapDetector.findGaps(in: samples, settings: .default, duration: duration)
+        XCTAssertEqual(gaps.count, 1)
+        XCTAssertEqual(gaps[0].end, duration, accuracy: 0.001)
+    }
+
+    func testGapsDoNotSpanAHoleInTheSamples() {
+        // Black on both sides of 20 unobserved seconds is not 23 seconds of
+        // blank: nothing is known about the middle.
+        var samples: [FrameSample] = []
+        for index in 0..<3 {
+            samples.append(
+                FrameSample(time: Double(index) * 0.5, meanLuma: 0.03, stdDevLuma: 0.01, temporalDelta: 0.005)
+            )
+        }
+        for index in 0..<3 {
+            samples.append(
+                FrameSample(time: 21.5 + Double(index) * 0.5, meanLuma: 0.03, stdDevLuma: 0.01, temporalDelta: 0.005)
+            )
+        }
+        let gaps = GapDetector.findGaps(in: samples, settings: .default)
+        XCTAssertTrue(gaps.isEmpty)
+        let holes = GapDetector.findHoles(in: samples, duration: 23, settings: .default)
+        XCTAssertEqual(holes.count, 1)
+        XCTAssertEqual(holes[0].start, 1.0, accuracy: 0.001)
+        XCTAssertEqual(holes[0].end, 21.5, accuracy: 0.001)
     }
 
     func testTapeWithNoGapsIsOneSegment() {
@@ -192,6 +278,7 @@ final class GapDetectorTests: XCTestCase {
         XCTAssertEqual(segments.count, 3)
         XCTAssertEqual(segments[1].endReason, .noiseGap)
         XCTAssertEqual(segments[2].startReason, .noiseGap)
+        assertLedgerTiles(samples: samples, duration: duration)
     }
 
     func testLeadingAndTrailingBlackAreTrimmed() {
@@ -204,6 +291,7 @@ final class GapDetectorTests: XCTestCase {
         XCTAssertEqual(segments.count, 1)
         XCTAssertGreaterThanOrEqual(segments[0].start, 4.0)
         XCTAssertLessThanOrEqual(segments[0].end, 66.0)
+        assertLedgerTiles(samples: samples, duration: duration)
     }
 
     // MARK: - Clock-driven boundaries

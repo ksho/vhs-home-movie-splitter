@@ -20,7 +20,8 @@ public struct DetectionSettings: Codable, Equatable, Sendable {
     /// A gap shorter than `minGapDuration` but at least this long is not cut;
     /// it is offered as a suggestion for a person to decide.
     public var suggestGapDuration: Double
-    /// Content shorter than this is set aside (and reported), not exported.
+    /// Content shorter than this is still exported, but flagged as short so a
+    /// person can look at it.
     public var minSegmentDuration: Double
     /// How far a segment reaches *into* the gap on each side. Outward, never
     /// inward: a little black at the ends of a file is harmless, a clipped
@@ -66,7 +67,7 @@ public struct DetectionSettings: Codable, Equatable, Sendable {
 }
 
 /// A stretch of non-content between two recordings.
-public struct Gap: Equatable, Sendable {
+public struct Gap: Codable, Equatable, Sendable {
     public var start: Double
     public var end: Double
     public var kind: FrameClass
@@ -99,42 +100,97 @@ public enum GapDetector {
         return .content
     }
 
+    /// The widest spacing between samples that still lets a shortest-possible
+    /// gap be seen. Further apart than this, nothing can be said about the
+    /// time in between.
+    static func maximumSampleSpacing(settings: DetectionSettings) -> Double {
+        settings.suggestGapDuration
+    }
+
+    /// Stretches of the file that the samples say nothing about: between two
+    /// samples further apart than the shortest detectable gap, or at either
+    /// end of the file. They are never blank, only unknown.
+    public static func findHoles(
+        in samples: [FrameSample],
+        duration: Double,
+        settings: DetectionSettings = .default
+    ) -> [TimeRange] {
+        let limit = maximumSampleSpacing(settings: settings)
+        guard let first = samples.first, let last = samples.last else {
+            return duration > 0 ? [TimeRange(start: 0, end: duration)] : []
+        }
+
+        var holes: [TimeRange] = []
+        if first.time > limit {
+            holes.append(TimeRange(start: 0, end: first.time))
+        }
+        for index in 1..<max(samples.count, 1) {
+            let before = samples[index - 1].time
+            let after = samples[index].time
+            if after - before > limit {
+                holes.append(TimeRange(start: before, end: after))
+            }
+        }
+        if duration - last.time > limit {
+            holes.append(TimeRange(start: last.time, end: duration))
+        }
+        return holes
+    }
+
     /// Contiguous runs of non-content lasting at least `minimumDuration`
     /// (default: `settings.minGapDuration`).
+    ///
+    /// A run never spans a stretch where samples are too far apart to vouch
+    /// for the time between them. When `duration` is given, a run that reaches
+    /// the last sample extends to the end of the file, so blank tape at the end
+    /// is not left as a sliver after the last sample.
     public static func findGaps(
         in samples: [FrameSample],
         settings: DetectionSettings = .default,
-        minimumDuration: Double? = nil
+        minimumDuration: Double? = nil,
+        duration: Double? = nil
     ) -> [Gap] {
         guard samples.count > 1 else { return [] }
         let threshold = minimumDuration ?? settings.minGapDuration
+        let spacingLimit = maximumSampleSpacing(settings: settings)
 
         var gaps: [Gap] = []
         var runStart: Int?
         var sawNoise = false
 
-        func closeRun(endingBefore index: Int) {
+        /// `reachesNext` is false when the run stops because the samples stop
+        /// or the picture of the next sample is unknown, not because picture
+        /// returned.
+        func closeRun(endingBefore index: Int, reachesNext: Bool) {
             guard let first = runStart else { return }
             runStart = nil
             defer { sawNoise = false }
             // A run's span reaches to the next sample, since the gap persisted
             // through the interval that sample terminates.
-            let start = samples[first].time
-            let end = index < samples.count ? samples[index].time : samples[index - 1].time
+            let start = first == 0 ? 0.0 : samples[first].time
+            var end = samples[index - 1].time
+            if reachesNext, index < samples.count {
+                end = samples[index].time
+            } else if index >= samples.count, let duration, duration - end <= spacingLimit {
+                end = max(end, duration)
+            }
             guard end - start >= threshold else { return }
             gaps.append(Gap(start: start, end: end, kind: sawNoise ? .noise : .black))
         }
 
         for (index, sample) in samples.enumerated() {
+            if index > 0, sample.time - samples[index - 1].time > spacingLimit {
+                closeRun(endingBefore: index, reachesNext: false)
+            }
             let cls = classify(sample, settings: settings)
             if cls == .content {
-                closeRun(endingBefore: index)
+                closeRun(endingBefore: index, reachesNext: true)
             } else {
                 if runStart == nil { runStart = index }
                 if cls == .noise { sawNoise = true }
             }
         }
-        closeRun(endingBefore: samples.count)
+        closeRun(endingBefore: samples.count, reachesNext: false)
 
         return gaps
     }
@@ -145,27 +201,32 @@ public enum GapDetector {
     /// never past the gap's midpoint — so two neighbours can never overlap,
     /// and whatever imprecision the exporter has lands in dead tape.
     ///
-    /// `kept` are worth exporting. `setAside` are stretches of picture too
-    /// short to count as a recording; they are returned rather than silently
-    /// discarded so they can be shown and rescued.
+    /// Every stretch that is not blank becomes a segment, however short; one
+    /// under `minSegmentDuration` is only flagged short. Blank at the very head
+    /// or tail of the tape produces no segment at all. When unsure, do not cut,
+    /// and never drop picture.
     public static func partition(
         gaps: [Gap],
         duration: Double,
         acceptedCuts: [SuggestedCut] = [],
         settings: DetectionSettings = .default
-    ) -> (kept: [Segment], setAside: [Segment]) {
+    ) -> [Segment] {
         struct Cut {
             var endOfPrevious: Double
             var startOfNext: Double
             var reason: BoundaryReason
         }
 
-        var cuts: [Cut] = gaps.map { gap in
-            Cut(
-                endOfPrevious: min(gap.start + settings.boundaryMargin, gap.midpoint),
-                startOfNext: max(gap.end - settings.boundaryMargin, gap.midpoint),
-                reason: gap.reason
-            )
+        var cuts: [Cut] = gaps.map { (gap: Gap) -> Cut in
+            // Blank that begins the file has no recording before it to reach
+            // into, and likewise at the end.
+            let previousEnd: Double = gap.start <= 0
+                ? 0.0
+                : min(gap.start + settings.boundaryMargin, gap.midpoint)
+            let nextStart: Double = gap.end >= duration
+                ? duration
+                : max(gap.end - settings.boundaryMargin, gap.midpoint)
+            return Cut(endOfPrevious: previousEnd, startOfNext: nextStart, reason: gap.reason)
         }
         for cut in acceptedCuts where cut.time > 0 && cut.time < duration {
             // A suggestion landing inside a detected gap is the same event
@@ -177,21 +238,13 @@ public enum GapDetector {
         }
         cuts.sort { $0.endOfPrevious < $1.endOfPrevious }
 
-        var kept: [Segment] = []
-        var setAside: [Segment] = []
+        var segments: [Segment] = []
 
         func append(_ start: Double, _ end: Double, _ startReason: BoundaryReason, _ endReason: BoundaryReason) {
             guard end > start else { return }
-            let segment = Segment(start: start, end: end, startReason: startReason, endReason: endReason)
-            if segment.duration >= settings.minSegmentDuration {
-                kept.append(segment)
-            } else if segment.duration > 2 * settings.boundaryMargin + 0.1 {
-                // Anything shorter than that is only the margins of a gap at
-                // the head or tail of the tape — no picture in it at all.
-                var disabled = segment
-                disabled.isEnabled = false
-                setAside.append(disabled)
-            }
+            var segment = Segment(start: start, end: end, startReason: startReason, endReason: endReason)
+            segment.isShort = segment.duration < settings.minSegmentDuration
+            segments.append(segment)
         }
 
         var cursor = 0.0
@@ -203,7 +256,7 @@ public enum GapDetector {
         }
         append(cursor, duration, cursorReason, .endOfTape)
 
-        return (kept, setAside)
+        return segments
     }
 
     /// Convenience: detect gaps in `samples` and split at them.
@@ -214,11 +267,11 @@ public enum GapDetector {
         settings: DetectionSettings = .default
     ) -> [Segment] {
         partition(
-            gaps: findGaps(in: samples, settings: settings),
+            gaps: findGaps(in: samples, settings: settings, duration: duration),
             duration: duration,
             acceptedCuts: clockBoundaries.map { SuggestedCut(time: $0, reason: .clockJump) },
             settings: settings
-        ).kept
+        )
     }
 }
 
