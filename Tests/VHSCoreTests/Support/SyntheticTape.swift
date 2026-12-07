@@ -68,6 +68,8 @@ struct SyntheticTape {
         /// Off by default so frames are stored in presentation order.
         var allowFrameReordering = false
         var includeAudio = true
+        /// Uncompressed 16-bit audio instead of AAC. QuickTime movies only.
+        var pcmAudio = false
         var container = Container.mp4
 
         init() {}
@@ -184,12 +186,23 @@ struct SyntheticTape {
             }
             audioFormat = format
 
-            let audioSettings: [String: Any] = [
+            var audioSettings: [String: Any] = [
                 AVFormatIDKey: kAudioFormatMPEG4AAC,
                 AVSampleRateKey: audioSampleRate,
                 AVNumberOfChannelsKey: 1,
                 AVEncoderBitRateKey: 64_000,
             ]
+            if options.pcmAudio {
+                audioSettings = [
+                    AVFormatIDKey: kAudioFormatLinearPCM,
+                    AVSampleRateKey: audioSampleRate,
+                    AVNumberOfChannelsKey: 1,
+                    AVLinearPCMBitDepthKey: 16,
+                    AVLinearPCMIsFloatKey: false,
+                    AVLinearPCMIsBigEndianKey: false,
+                    AVLinearPCMIsNonInterleaved: false,
+                ]
+            }
             let input = AVAssetWriterInput(
                 mediaType: .audio,
                 outputSettings: audioSettings,

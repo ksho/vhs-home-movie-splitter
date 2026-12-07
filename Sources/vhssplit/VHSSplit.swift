@@ -14,7 +14,7 @@ struct VHSSplit: AsyncParsableCommand {
         guessed defaults. Analysis is cached, so re-running detection with \
         different thresholds is instant.
         """,
-        subcommands: [Probe.self, Analyze.self, Plot.self, Split.self, ClearCache.self],
+        subcommands: [Probe.self, Analyze.self, Plot.self, Split.self, ClearCache.self, CutProbe.self],
         defaultSubcommand: Analyze.self
     )
 }
@@ -188,7 +188,7 @@ struct Plot: AsyncParsableCommand {
 
         let cache = AnalysisCache()
         let samples: [FrameSample]
-        if settings.useCache, let cached = cache.load(for: url, settings: settings.sampling) {
+        if settings.useCache, let cached = cache.loadSamples(for: url, settings: settings.sampling) {
             samples = cached.samples
             print("Using cached analysis (\(samples.count) samples).")
         } else {
@@ -201,11 +201,12 @@ struct Plot: AsyncParsableCommand {
                 }
             )
             clearProgressLine()
-            cache.store(
-                AnalysisCache.Entry(
+            // Samples only: plot never reads dates, so it must not leave
+            // anything that looks like a finished analysis.
+            cache.storeSamples(
+                AnalysisCache.SamplesEntry(
                     samples: samples,
                     info: info,
-                    observations: [],
                     samplingSettings: settings.sampling
                 ),
                 for: url,

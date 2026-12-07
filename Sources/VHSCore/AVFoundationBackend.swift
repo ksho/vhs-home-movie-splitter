@@ -475,3 +475,14 @@ actor ProgressCounter {
         report(min(1.0, Double(done) / Double(total)))
     }
 }
+
+// MARK: - Keyframes
+
+extension AVFoundationBackend {
+    /// Presentation times, in seconds and ascending, of the video track's
+    /// sync samples (keyframes), read from the compressed stream without
+    /// decoding.
+    public func keyframeTimes(_ url: URL) async throws -> [Double] {
+        return try await CutExperiment().keyframeTimes(of: url)
+    }
+}
