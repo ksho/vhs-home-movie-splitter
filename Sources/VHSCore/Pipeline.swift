@@ -120,8 +120,8 @@ public struct SplitterPipeline: Sendable {
 
         // Samples and the timestamp sweep are the only expensive work. Each
         // has its own cache entry, so having one never implies having the other.
-        var samples: [FrameSample]
-        var observations: [StampObservation]
+        let samples: [FrameSample]
+        let observations: [StampObservation]
 
         if settings.useCache, let cached = cache.loadSamples(for: url, settings: settings.sampling) {
             samples = cached.samples
@@ -163,11 +163,8 @@ public struct SplitterPipeline: Sendable {
             observations = try await sweepTimestamps(url: url, info: info, settings: settings)
             progress(PipelineProgress(stage: .scanningTimestamps, fraction: 1, detail: nil))
             if settings.useCache {
-                var cachedObservations: [AnalysisCache.CachedObservation] = []
-                for observation in observations {
-                    cachedObservations.append(
-                        AnalysisCache.CachedObservation(time: observation.time, stamp: observation.stamp)
-                    )
+                let cachedObservations = observations.map {
+                    AnalysisCache.CachedObservation(time: $0.time, stamp: $0.stamp)
                 }
                 cache.storeReadings(
                     AnalysisCache.ReadingsEntry(
@@ -235,7 +232,7 @@ public struct SplitterPipeline: Sendable {
         }
         for boundary in clockBoundaries {
             // A jump inside a blank stretch is the same event as the gap.
-            let insideGap = gaps.contains { boundary >= $0.start && boundary <= $0.end }
+            let insideGap = gaps.contains { $0.contains(boundary) }
             if !insideGap {
                 suggestedCuts.append(clockSuggestion(at: boundary, observations: credible))
             }
@@ -350,8 +347,6 @@ public struct SplitterPipeline: Sendable {
         case .black, .content: word = "black"
         }
 
-        // Said in the order a person would check it: too short first, then
-        // what the audio did.
         var why = "automatic cuts need at least \(needed)s"
         if gap.duration >= settings.minGapDuration, gap.kind == .black {
             switch gap.audio {
@@ -576,12 +571,7 @@ public struct SplitterPipeline: Sendable {
     /// wanted; the keyframe is where the copy has to begin, and the lead-in
     /// it adds is hidden by the file's edit list.
     private static func storedStart(for segment: Segment, keyframes: [Double]) -> Double {
-        var found = segment.start
-        for time in keyframes {
-            if time > segment.start + 0.001 { break }
-            found = time
-        }
-        return found
+        CoverageLedger.keyframe(atOrBefore: segment.start, in: keyframes) ?? segment.start
     }
 
     private func exportOne(
@@ -642,13 +632,6 @@ public struct SplitterPipeline: Sendable {
         "end_reason", "status", "verification", "short", "repeat_seconds", "ledger_category",
     ]
 
-    /// A sidecar record of what came from where: one row for every entry in
-    /// the ledger, so nothing the tape held goes unmentioned. Exported rows
-    /// carry source timecodes, the date and how it was arrived at, the clock
-    /// if one was legible, and whether the file passed its check. Rows for
-    /// excluded footage, discarded blank and repeated footage say what became
-    /// of that stretch. Keeps the filenames readable without throwing away
-    /// the detail.
     private func writeManifest(
         for analysis: TapeAnalysis,
         results: [ExportResult],
@@ -665,7 +648,6 @@ public struct SplitterPipeline: Sendable {
         let tapeNumber = analysis.tapeNumber ?? ""
         let labelSpan = analysis.dateRange?.label ?? ""
 
-        // Rows are ordered by where they start on the tape.
         var rows: [(start: Double, row: [String])] = []
 
         for result in results {
@@ -757,7 +739,6 @@ public struct SplitterPipeline: Sendable {
             }
         }
 
-        // A stable order: by start, ties kept as built.
         let ordered = rows.enumerated().sorted { lhs, rhs in
             if lhs.element.start != rhs.element.start { return lhs.element.start < rhs.element.start }
             return lhs.offset < rhs.offset
@@ -769,7 +750,6 @@ public struct SplitterPipeline: Sendable {
         }
         let text = lines.joined(separator: "\n") + "\n"
 
-        // Never replace an earlier run's manifest either.
         let stem = analysis.sourceURL.deletingPathExtension().lastPathComponent
         var manifest = directory.appendingPathComponent("\(stem)-manifest.csv")
         var suffix = 2
@@ -831,11 +811,8 @@ extension TapeAnalysis {
         var copy = self
         for index in copy.segments.indices where copy.segments[index].date == nil {
             let segment = copy.segments[index]
-            var inside: [StampObservation] = []
-            for observation in observations {
-                if observation.time >= segment.start && observation.time <= segment.end {
-                    inside.append(observation)
-                }
+            let inside = observations.filter {
+                $0.time >= segment.start && $0.time <= segment.end
             }
             copy.segments[index].date = DateResolver.resolve(
                 observations: inside,

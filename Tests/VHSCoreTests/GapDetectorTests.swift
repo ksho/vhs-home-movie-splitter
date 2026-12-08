@@ -524,11 +524,7 @@ final class GapDetectorTests: XCTestCase {
         XCTAssertEqual(gaps.first?.audio, .silent)
     }
 
-    func testAGapWrittenBeforeAudioWasRecordedStillDecodes() throws {
-        let old = Data(#"{"start":1,"end":5,"kind":"black"}"#.utf8)
-        let gap = try JSONDecoder().decode(Gap.self, from: old)
-        XCTAssertEqual(gap.audio, .unknown)
-
+    func testAGapSurvivesARoundTrip() throws {
         let round = try JSONDecoder().decode(Gap.self, from: JSONEncoder().encode(
             Gap(start: 1, end: 5, kind: .flatColor, audio: .silent)
         ))

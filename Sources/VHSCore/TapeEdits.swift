@@ -236,7 +236,7 @@ public enum TapeEditor {
             // stretch when accepted, as accepting every suggestion does.
             var containing: Gap?
             for gap in analysis.gaps where gap.duration < settings.minGapDuration {
-                if cut.time >= gap.start && cut.time <= gap.end {
+                if gap.contains(cut.time) {
                     containing = gap
                     break
                 }
@@ -280,7 +280,7 @@ public enum TapeEditor {
         for (index, candidate) in candidates.enumerated() {
             if index == skipped || !candidate.isActive { continue }
             guard let gap = candidate.gap else { continue }
-            if time >= gap.start && time <= gap.end { return true }
+            if gap.contains(time) { return true }
         }
         return false
     }

@@ -39,7 +39,7 @@ public struct TapeFingerprint: Codable, Equatable, Sendable {
             }
         }
         let digest = hasher.finalize()
-        let hash = digest.map { String(format: "%02x", $0) }.joined()
+        let hash = hexString(digest)
 
         // Rounded to the millisecond so the same file probed twice agrees.
         let rounded = (duration * 1000).rounded() / 1000

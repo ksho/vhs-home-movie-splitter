@@ -180,6 +180,11 @@ public struct AnalysisCache: Sendable {
 
     private func hash(_ parts: [String]) -> String {
         let digest = SHA256.hash(data: Data(parts.joined(separator: "|").utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
+        return hexString(digest)
     }
+}
+
+/// A digest as lowercase hexadecimal.
+func hexString<D: Sequence>(_ digest: D) -> String where D.Element == UInt8 {
+    digest.map { String(format: "%02x", $0) }.joined()
 }

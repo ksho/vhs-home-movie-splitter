@@ -107,7 +107,7 @@ public struct CutExperiment: Sendable {
 
     /// Presentation times, ascending, of the video track's sync samples.
     public func keyframeTimes(of url: URL) async throws -> [Double] {
-        guard let table = try await SampleTable.read(url: url, mediaType: .video) else { return [] }
+        guard let table = try await SampleTable.read(url: url, mediaType: .video, referencesOnly: true) else { return [] }
         var times: [Double] = []
         for record in table.records where record.isSync {
             times.append(record.pts)
@@ -653,12 +653,13 @@ struct SampleTable {
         return records.sorted { $0.pts < $1.pts }
     }
 
-    /// Compressed samples, in decode order, exactly as stored.
-    static func read(url: URL, mediaType: AVMediaType) async throws -> SampleTable? {
+    /// Compressed samples, in decode order, exactly as stored. With
+    /// `referencesOnly` the media data is not read, so sizes come back empty.
+    static func read(url: URL, mediaType: AVMediaType, referencesOnly: Bool = false) async throws -> SampleTable? {
         let asset = AVURLAsset(url: url)
         let tracks = try await asset.loadTracks(withMediaType: mediaType)
         guard let track = tracks.first else { return nil }
-        return try collect(asset: asset, track: track, settings: nil)
+        return try collect(asset: asset, track: track, settings: nil, referencesOnly: referencesOnly)
     }
 
     /// Decoded video frames, as a player would present them.
@@ -678,10 +679,16 @@ struct SampleTable {
     private static func collect(
         asset: AVAsset,
         track: AVAssetTrack,
-        settings: [String: Any]?
+        settings: [String: Any]?,
+        referencesOnly: Bool = false
     ) throws -> SampleTable {
         let reader = try AVAssetReader(asset: asset)
-        let output = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
+        let output: AVAssetReaderOutput
+        if referencesOnly {
+            output = AVAssetReaderSampleReferenceOutput(track: track)
+        } else {
+            output = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
+        }
         output.alwaysCopiesSampleData = false
         guard reader.canAdd(output) else {
             throw CutExperimentError.failed("The reader refused the track.")

@@ -349,7 +349,6 @@ struct Split: AsyncParsableCommand {
         printSegmentTable(analysis)
         let clean = printAnalysisReport(analysis, suggestionsApplied: options.applySuggestions)
         if !clean {
-            // Nothing is written from a tape whose account has a hole.
             throw ExitCode.failure
         }
 
@@ -556,10 +555,11 @@ func printAnalysisReport(_ analysis: TapeAnalysis, suggestionsApplied: Bool) -> 
 
     print("")
     print("Ledger:")
+    let ledger = analysis.ledger
     var exported = 0.0
     var excluded = 0.0
     var blank = 0.0
-    for entry in analysis.ledger.entries {
+    for entry in ledger.entries {
         switch entry.kind {
         case .exported: exported += entry.range.duration
         case .excludedByUser: excluded += entry.range.duration
@@ -578,7 +578,7 @@ func printAnalysisReport(_ analysis: TapeAnalysis, suggestionsApplied: Bool) -> 
         }
     }
 
-    let report = analysis.ledger.check()
+    let report = ledger.check()
     for range in report.uncovered {
         let text = "\(formatTimecode(range.start)) -> \(formatTimecode(range.end))"
         print("  ERROR: not accounted for: \(text) (\(String(format: "%.1f", range.duration))s)")

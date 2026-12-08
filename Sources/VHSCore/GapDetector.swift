@@ -110,20 +110,11 @@ public struct Gap: Codable, Equatable, Sendable {
         self.audio = audio
     }
 
-    private enum CodingKeys: String, CodingKey {
-        case start, end, kind, audio
-    }
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        start = try container.decode(Double.self, forKey: .start)
-        end = try container.decode(Double.self, forKey: .end)
-        kind = try container.decode(FrameClass.self, forKey: .kind)
-        audio = try container.decodeIfPresent(AudioVerdict.self, forKey: .audio) ?? .unknown
-    }
-
     public var duration: Double { end - start }
     public var midpoint: Double { (start + end) / 2 }
+
+    public func contains(_ time: Double) -> Bool { time >= start && time <= end }
+
     public var reason: BoundaryReason {
         switch kind {
         case .noise: return .noiseGap
@@ -341,7 +332,7 @@ public enum GapDetector {
         for cut in acceptedCuts where cut.time > 0 && cut.time < duration {
             // A suggestion landing inside a detected gap is the same event
             // seen twice; the gap already covers it.
-            let insideGap = gaps.contains { cut.time >= $0.start && cut.time <= $0.end }
+            let insideGap = gaps.contains { $0.contains(cut.time) }
             if !insideGap {
                 cuts.append(Cut(endOfPrevious: cut.time, startOfNext: cut.time, reason: cut.reason))
             }

@@ -120,6 +120,12 @@ public struct AVFoundationBackend: MediaBackend {
             start = end
         }
 
+        // The audio is a separate track and does not depend on the picture, so
+        // its pass runs beside the video chunks.
+        async let audioWindowLevels: [Double?] = info.hasAudio
+            ? Self.audioLevels(url: url, interval: interval, windowCount: totalSamples)
+            : []
+
         // Each chunk gets its own reader and runs independently. This is where
         // the wall-clock win lives — the rest of the pipeline is cheap by
         // comparison.
@@ -152,11 +158,10 @@ public struct AVFoundationBackend: MediaBackend {
         var sorted = collected.sorted { $0.time < $1.time }
         Self.backfillFirstDelta(&sorted)
 
-        // Read after the picture, on its own reader: the audio is a separate
-        // track and costs little beside the video. Without a reading, a
+        // Read on its own reader, beside the picture. Without a reading, a
         // sample's level stays nil.
         if info.hasAudio, !sorted.isEmpty {
-            let levels = await Self.audioLevels(url: url, interval: interval, windowCount: totalSamples)
+            let levels = await audioWindowLevels
             for index in sorted.indices {
                 let window = Int((sorted[index].time / interval).rounded())
                 if window >= 0, window < levels.count {
@@ -492,7 +497,6 @@ public struct AVFoundationBackend: MediaBackend {
         if session.status == .completed && !Task.isCancelled {
             return
         }
-        // Whatever stopped it, no half-written file may stay behind.
         try? FileManager.default.removeItem(at: output)
         if Task.isCancelled || session.status == .cancelled {
             throw CancellationError()
@@ -528,7 +532,6 @@ public struct AVFoundationBackend: MediaBackend {
                 if let first = edits.first {
                     let mapping = first.timeMapping
                     if first.isEmpty {
-                        // Footage that begins after an empty stretch starts late.
                         videoStart = mapping.target.start.seconds + mapping.target.duration.seconds
                     } else {
                         videoStart = mapping.target.start.seconds
@@ -765,6 +768,6 @@ extension AVFoundationBackend {
     /// sync samples (keyframes), read from the compressed stream without
     /// decoding.
     public func keyframeTimes(_ url: URL) async throws -> [Double] {
-        return try await CutExperiment().keyframeTimes(of: url)
+        return try await keyframeTimes(url: url)
     }
 }

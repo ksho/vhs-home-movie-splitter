@@ -166,11 +166,11 @@ extension TruthFile {
         )
     }
 
-    private static func parseGap(_ raw: Any, field: String, duration: Double) throws -> TruthGap {
-        guard let object = raw as? [String: Any] else {
-            throw TruthFileError.invalid(field: field, problem: "must be an object with start, end and kind")
-        }
-        try rejectUnknownKeys(in: object, allowed: ["start", "end", "kind"], prefix: field + ".")
+    private static func readSpan(
+        of object: [String: Any],
+        field: String,
+        duration: Double
+    ) throws -> (start: Double, end: Double) {
         let start = try number(object["start"], field: field + ".start")
         let end = try number(object["end"], field: field + ".end")
         guard start >= 0 else {
@@ -182,6 +182,15 @@ extension TruthFile {
         guard end <= duration else {
             throw TruthFileError.invalid(field: field + ".end", problem: "is past the end of the tape (duration)")
         }
+        return (start, end)
+    }
+
+    private static func parseGap(_ raw: Any, field: String, duration: Double) throws -> TruthGap {
+        guard let object = raw as? [String: Any] else {
+            throw TruthFileError.invalid(field: field, problem: "must be an object with start, end and kind")
+        }
+        try rejectUnknownKeys(in: object, allowed: ["start", "end", "kind"], prefix: field + ".")
+        let (start, end) = try readSpan(of: object, field: field, duration: duration)
         guard let kindText = object["kind"] as? String, let kind = TruthGapKind(rawValue: kindText) else {
             throw TruthFileError.invalid(field: field + ".kind", problem: "must be \"black\", \"snow\" or \"blue\"")
         }
@@ -193,17 +202,7 @@ extension TruthFile {
             throw TruthFileError.invalid(field: field, problem: "must be an object with start and end")
         }
         try rejectUnknownKeys(in: object, allowed: ["start", "end", "note"], prefix: field + ".")
-        let start = try number(object["start"], field: field + ".start")
-        let end = try number(object["end"], field: field + ".end")
-        guard start >= 0 else {
-            throw TruthFileError.invalid(field: field + ".start", problem: "must not be negative")
-        }
-        guard end > start else {
-            throw TruthFileError.invalid(field: field + ".end", problem: "must be after start")
-        }
-        guard end <= duration else {
-            throw TruthFileError.invalid(field: field + ".end", problem: "is past the end of the tape (duration)")
-        }
+        let (start, end) = try readSpan(of: object, field: field, duration: duration)
         var note: String?
         if let rawNote = object["note"] {
             guard let text = rawNote as? String else {
@@ -285,7 +284,6 @@ public struct ExportMeasurement: Equatable, Sendable {
         var leading = 0
         while leading < classes.count, classes[leading] != .content { leading += 1 }
 
-        // A file with no picture at all is all leading blank.
         if leading == classes.count {
             return ExportMeasurement(
                 name: name,

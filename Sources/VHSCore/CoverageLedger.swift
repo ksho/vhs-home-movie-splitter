@@ -111,6 +111,20 @@ public struct CoverageLedger: Equatable, Sendable {
         return CoverageLedger(duration: duration, entries: entries, holes: holes)
     }
 
+    /// How far past a start a keyframe may fall and still count as at it.
+    static let keyframeSlack = 0.001
+
+    /// The last keyframe at or before `start`, reading `keyframes` in order
+    /// and stopping at the first one past it.
+    static func keyframe(atOrBefore start: Double, in keyframes: [Double]) -> Double? {
+        var found: Double?
+        for time in keyframes {
+            if time > start + keyframeSlack { break }
+            found = time
+        }
+        return found
+    }
+
     /// The stretches of earlier footage that `segment`'s file also stores.
     ///
     /// A file cut by copying starts on the keyframe at or before its start,
@@ -123,15 +137,11 @@ public struct CoverageLedger: Equatable, Sendable {
         among segments: [Segment],
         keyframes: [Double]
     ) -> [TimeRange] {
-        let slack = 0.001
+        let slack = Self.keyframeSlack
         guard segment.start > slack else { return [] }
 
-        var keyframe: Double?
-        for time in keyframes {
-            if time > segment.start + slack { break }
-            keyframe = time
-        }
-        guard let keyframe, segment.start - keyframe > slack else { return [] }
+        guard let keyframe = Self.keyframe(atOrBefore: segment.start, in: keyframes),
+              segment.start - keyframe > slack else { return [] }
 
         var ranges: [TimeRange] = []
         for other in segments where other.start < segment.start {
@@ -150,8 +160,6 @@ public struct CoverageLedger: Equatable, Sendable {
     public func check(tolerance: Double = 1e-6) -> Report {
         var ranges: [TimeRange] = []
         for entry in entries {
-            // A declared repeat sits on top of an entry that already
-            // accounts for the time.
             if entry.kind == .repeatedFootage { continue }
             let start = max(entry.range.start, 0)
             let end = min(entry.range.end, duration)

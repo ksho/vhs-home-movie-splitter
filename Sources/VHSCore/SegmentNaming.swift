@@ -37,7 +37,6 @@ public struct SegmentNamer {
         let fallback = Self.sanitised(sourceName) ?? "Untitled"
 
         for (offset, segment) in segments.enumerated() {
-            // A typed name wins, then a date that was read, then the source.
             var label = fallback
             if let dateLabel = Self.readDate(of: segment)?.isoDate {
                 label = dateLabel

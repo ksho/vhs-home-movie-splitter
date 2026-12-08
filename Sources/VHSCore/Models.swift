@@ -153,7 +153,7 @@ public struct PartialDate: Codable, Equatable, Hashable, Sendable {
     public var label: String {
         guard let month else { return String(format: "%04d", year) }
         guard let day else { return String(format: "%04d-%02d", year, month) }
-        return String(format: "%04d-%02d-%02d", year, month, day)
+        return earliest.isoDate
     }
 }
 
