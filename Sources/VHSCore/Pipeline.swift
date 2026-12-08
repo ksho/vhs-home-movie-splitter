@@ -78,6 +78,19 @@ public struct ExportResult: Sendable {
     public var outputURL: URL
     public var succeeded: Bool
     public var errorDescription: String?
+    /// What reopening the written file found. Nil when no file was written.
+    public var verification: ExportCheck?
+    /// Earlier footage the file also stores, because it begins on the
+    /// keyframe before the cut. A player that honours the file's edit list
+    /// does not show it; one that does not would.
+    public var repeated: [TimeRange] = []
+
+    /// How much footage is stored twice, in seconds.
+    public var repeatedSeconds: Double {
+        var total = 0.0
+        for range in repeated { total += range.duration }
+        return total
+    }
 }
 
 /// Ties the stages together: probe, sample, detect, date, export.
@@ -243,7 +256,7 @@ public struct SplitterPipeline: Sendable {
         // Dates are read after the cut list is final, so every segment is
         // dated against its own boundaries.
         progress(PipelineProgress(stage: .readingDates, fraction: 0, detail: nil))
-        segments = try await assignDates(
+        let dated = try await assignDates(
             to: segments,
             url: url,
             sweepObservations: observations,
@@ -253,6 +266,8 @@ public struct SplitterPipeline: Sendable {
                 progress(PipelineProgress(stage: .readingDates, fraction: fraction, detail: nil))
             }
         )
+        segments = dated.segments
+        let allObservations: [StampObservation] = observations + dated.observations
 
         return TapeAnalysis(
             sourceURL: url,
@@ -263,7 +278,8 @@ public struct SplitterPipeline: Sendable {
             dateRange: parsedName.range,
             suggestedCuts: applying ? [] : suggestedCuts,
             gaps: gaps,
-            holes: holes
+            holes: holes,
+            observations: allObservations
         )
     }
 
@@ -392,11 +408,14 @@ public struct SplitterPipeline: Sendable {
         parsedName: ParsedFilename,
         settings: PipelineSettings,
         progress: @Sendable @escaping (Double) -> Void
-    ) async throws -> [Segment] {
-        guard !segments.isEmpty else { return segments }
+    ) async throws -> (segments: [Segment], observations: [StampObservation]) {
+        guard !segments.isEmpty else { return (segments, []) }
 
         let reader = BurnInReader(numericOrder: settings.numericOrder)
         var updated: [Segment] = []
+        // Readings taken here, beyond the sweep's, kept for dating again
+        // after review changes where segments begin and end.
+        var taken: [StampObservation] = []
 
         for (index, segment) in segments.enumerated() {
             // Anything the whole-tape sweep already saw inside this segment is
@@ -416,7 +435,9 @@ public struct SplitterPipeline: Sendable {
                     at: targetTimes,
                     bottomStripFraction: settings.bottomStripFraction
                 )
-                observations.append(contentsOf: await reader.read(frames: frames))
+                let read = await reader.read(frames: frames)
+                observations.append(contentsOf: read)
+                taken.append(contentsOf: read)
             }
 
             var copy = segment
@@ -429,23 +450,46 @@ public struct SplitterPipeline: Sendable {
             progress(Double(index + 1) / Double(segments.count))
         }
 
-        return updated
+        return (updated, taken)
     }
+
 
     // MARK: - Export
 
+    /// Writes one file per enabled segment into `directory`.
+    ///
+    /// Each file is written under a hidden temporary name beside its final
+    /// one, reopened and checked, and only then renamed into place, so the
+    /// folder never holds a half-written file under a real name and a file
+    /// that was already there is never touched. Cancelling the calling task
+    /// stops the copies and removes their temporary files; completed files
+    /// stay. Throws before writing anything when the source cannot be copied
+    /// into its container or the destination has less free space than the
+    /// source takes.
     public func export(
         analysis: TapeAnalysis,
         to directory: URL,
         namer: SegmentNamer = SegmentNamer(),
         maximumConcurrent: Int = 3,
+        availableSpace: (URL) -> Int64? = SplitterPipeline.availableSpace(at:),
         progress: @Sendable @escaping (PipelineProgress) -> Void = { _ in }
     ) async throws -> [ExportResult] {
 
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-
         let segments = analysis.segments.filter(\.isEnabled)
         guard !segments.isEmpty else { return [] }
+
+        try await backend.prepareExport(
+            url: analysis.sourceURL,
+            info: analysis.info,
+            fileExtension: analysis.info.passthroughFileExtension
+        )
+        try checkFreeSpace(source: analysis.sourceURL, directory: directory, availableSpace: availableSpace)
+
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+
+        // Where the keyframes fall decides what each file stores before its
+        // cut. Without them nothing can be declared, and nothing is.
+        let keyframes: [Double] = (try? await backend.keyframeTimes(url: analysis.sourceURL)) ?? []
 
         let names = namer.outputFilenames(for: analysis, in: directory)
 
@@ -463,26 +507,24 @@ public struct SplitterPipeline: Sendable {
             let batch = try await withThrowingTaskGroup(of: ExportResult.self) { group in
                 for index in batchStart..<batchEnd {
                     let segment = segments[index]
-                    let output = directory.appendingPathComponent(names[index])
+                    let name = names[index]
+                    let storedStart = Self.storedStart(for: segment, keyframes: keyframes)
+                    let repeated = CoverageLedger.repeatedRanges(
+                        for: segment,
+                        among: analysis.segments,
+                        keyframes: keyframes
+                    )
                     group.addTask {
-                        do {
-                            try await backend.exportSegment(
-                                url: analysis.sourceURL,
-                                start: segment.start,
-                                end: segment.end,
-                                to: output
-                            )
-                            await counter.increment()
-                            return ExportResult(segment: segment, outputURL: output, succeeded: true)
-                        } catch {
-                            await counter.increment()
-                            return ExportResult(
-                                segment: segment,
-                                outputURL: output,
-                                succeeded: false,
-                                errorDescription: error.localizedDescription
-                            )
-                        }
+                        let result = try await self.exportOne(
+                            analysis: analysis,
+                            segment: segment,
+                            name: name,
+                            directory: directory,
+                            storedStart: storedStart,
+                            repeated: repeated
+                        )
+                        await counter.increment()
+                        return result
                     }
                 }
                 var collected: [ExportResult] = []
@@ -492,28 +534,145 @@ public struct SplitterPipeline: Sendable {
             results.append(contentsOf: batch)
         }
 
+        results.sort { $0.segment.start < $1.segment.start }
         try writeManifest(for: analysis, results: results, to: directory)
         return results
     }
 
-    /// A sidecar record of what came from where — source timecodes, the date
-    /// and how it was arrived at, the clock if one was legible. Keeps the
-    /// filenames readable without throwing away the detail.
+    /// Free space on the volume that holds `directory`, in bytes, or nil when
+    /// it cannot be read. A folder not made yet is measured by the nearest
+    /// folder above it that exists.
+    public static func availableSpace(at directory: URL) -> Int64? {
+        var probe = directory
+        while !FileManager.default.fileExists(atPath: probe.path) {
+            let parent = probe.deletingLastPathComponent()
+            if parent.path == probe.path { return nil }
+            probe = parent
+        }
+        let keys: Set<URLResourceKey> = [.volumeAvailableCapacityForImportantUsageKey]
+        guard let values = try? probe.resourceValues(forKeys: keys) else { return nil }
+        return values.volumeAvailableCapacityForImportantUsage
+    }
+
+    /// The segments together can be no larger than the source, so a
+    /// destination with less room than the source cannot be trusted with
+    /// them. A size or a free-space figure that cannot be read does not block.
+    private func checkFreeSpace(
+        source: URL,
+        directory: URL,
+        availableSpace: (URL) -> Int64?
+    ) throws {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: source.path)
+        guard let sizeValue = attributes?[.size] as? NSNumber else { return }
+        let needed = sizeValue.int64Value
+        guard let available = availableSpace(directory) else { return }
+        if available < needed {
+            throw VHSError.insufficientSpace(needed: needed, available: available)
+        }
+    }
+
+    /// Where the file for `segment` begins storing footage: the latest
+    /// keyframe at or before its start. The export is asked for the cut as
+    /// wanted; the keyframe is where the copy has to begin, and the lead-in
+    /// it adds is hidden by the file's edit list.
+    private static func storedStart(for segment: Segment, keyframes: [Double]) -> Double {
+        var found = segment.start
+        for time in keyframes {
+            if time > segment.start + 0.001 { break }
+            found = time
+        }
+        return found
+    }
+
+    private func exportOne(
+        analysis: TapeAnalysis,
+        segment: Segment,
+        name: String,
+        directory: URL,
+        storedStart: Double,
+        repeated: [TimeRange]
+    ) async throws -> ExportResult {
+        let output = directory.appendingPathComponent(name)
+        let temporary = directory.appendingPathComponent(".partial-\(UUID().uuidString)-\(name)")
+
+        do {
+            try await backend.exportSegment(
+                url: analysis.sourceURL,
+                start: segment.start,
+                end: segment.end,
+                to: temporary
+            )
+            try Task.checkCancellation()
+            let check = await backend.verifyExport(
+                of: temporary,
+                source: analysis.info,
+                start: segment.start,
+                end: segment.end,
+                storedStart: storedStart
+            )
+            // Moving never replaces: it fails if the name has been taken.
+            try FileManager.default.moveItem(at: temporary, to: output)
+            return ExportResult(
+                segment: segment,
+                outputURL: output,
+                succeeded: true,
+                errorDescription: nil,
+                verification: check,
+                repeated: repeated
+            )
+        } catch {
+            try? FileManager.default.removeItem(at: temporary)
+            if error is CancellationError || Task.isCancelled {
+                throw CancellationError()
+            }
+            return ExportResult(
+                segment: segment,
+                outputURL: output,
+                succeeded: false,
+                errorDescription: error.localizedDescription,
+                verification: nil,
+                repeated: []
+            )
+        }
+    }
+
+    private static let manifestColumns = [
+        "output", "source", "tape_number", "label_span", "start_seconds", "end_seconds",
+        "duration_seconds", "date", "time", "date_source", "confidence", "start_reason",
+        "end_reason", "status", "verification", "short", "repeat_seconds", "ledger_category",
+    ]
+
+    /// A sidecar record of what came from where: one row for every entry in
+    /// the ledger, so nothing the tape held goes unmentioned. Exported rows
+    /// carry source timecodes, the date and how it was arrived at, the clock
+    /// if one was legible, and whether the file passed its check. Rows for
+    /// excluded footage, discarded blank and repeated footage say what became
+    /// of that stretch. Keeps the filenames readable without throwing away
+    /// the detail.
     private func writeManifest(
         for analysis: TapeAnalysis,
         results: [ExportResult],
         to directory: URL
     ) throws {
-        var rows = [
-            "output,source,tape_number,label_span,start_seconds,end_seconds,duration_seconds,date,time,date_source,confidence,start_reason,end_reason,status",
-        ]
+        var repeats: [TimeRange] = []
+        for result in results where result.succeeded {
+            repeats.append(contentsOf: result.repeated)
+        }
+        let ledger = analysis.ledger(repeats: repeats)
+
+        let seconds: (Double) -> String = { String(format: "%.3f", $0) }
+        let sourceName = analysis.sourceURL.lastPathComponent
+        let tapeNumber = analysis.tapeNumber ?? ""
+        let labelSpan = analysis.dateRange?.label ?? ""
+
+        // Rows are ordered by where they start on the tape.
+        var rows: [(start: Double, row: [String])] = []
 
         for result in results {
             let segment = result.segment
             let stamp = segment.date?.stamp
             // Each value is named and typed on its own line: one large array
             // literal of mixed optional expressions is too slow to type-check.
-            let seconds: (Double) -> String = { String(format: "%.3f", $0) }
             var time = ""
             if let stamp, let hour = stamp.hour {
                 time = String(format: "%02d:%02d", hour, stamp.minute ?? 0)
@@ -525,14 +684,18 @@ public struct SplitterPipeline: Sendable {
             let status: String = result.succeeded
                 ? "ok"
                 : "failed: \(result.errorDescription ?? "unknown")"
+            var verification = ""
+            if let check = result.verification {
+                verification = check.passed ? "ok" : "failed: \(check.detail)"
+            }
 
             var fields: [String] = []
             fields.append(result.outputURL.lastPathComponent)
-            fields.append(analysis.sourceURL.lastPathComponent)
-            fields.append(analysis.tapeNumber ?? "")
+            fields.append(sourceName)
+            fields.append(tapeNumber)
             // Kept alongside every row: it is what any burned-in reading
             // was checked against, so a wrong label explains a wrong date.
-            fields.append(analysis.dateRange?.label ?? "")
+            fields.append(labelSpan)
             fields.append(seconds(segment.start))
             fields.append(seconds(segment.end))
             fields.append(seconds(segment.duration))
@@ -543,17 +706,142 @@ public struct SplitterPipeline: Sendable {
             fields.append(segment.startReason.rawValue)
             fields.append(segment.endReason.rawValue)
             fields.append(status)
-            rows.append(fields.map(csvEscaped).joined(separator: ","))
+            fields.append(verification)
+            fields.append(segment.isShort ? "yes" : "no")
+            fields.append(seconds(result.succeeded ? result.repeatedSeconds : 0))
+            fields.append("exported")
+            rows.append((segment.start, fields))
+
+            if result.succeeded {
+                for range in result.repeated {
+                    rows.append((range.start, otherRow(
+                        output: result.outputURL.lastPathComponent,
+                        sourceName: sourceName,
+                        tapeNumber: tapeNumber,
+                        labelSpan: labelSpan,
+                        range: range,
+                        status: "stored again in this file",
+                        repeatSeconds: range.duration,
+                        category: "repeat"
+                    )))
+                }
+            }
         }
 
-        let manifest = directory.appendingPathComponent(
-            "\(analysis.sourceURL.deletingPathExtension().lastPathComponent)-manifest.csv"
-        )
-        try rows.joined(separator: "\n").appending("\n").write(to: manifest, atomically: true, encoding: .utf8)
+        for entry in ledger.entries {
+            switch entry.kind {
+            case .exported, .repeatedFootage:
+                continue
+            case .excludedByUser:
+                rows.append((entry.range.start, otherRow(
+                    output: "",
+                    sourceName: sourceName,
+                    tapeNumber: tapeNumber,
+                    labelSpan: labelSpan,
+                    range: entry.range,
+                    status: "excluded by user",
+                    repeatSeconds: 0,
+                    category: "excluded by user"
+                )))
+            case .discardedBlank(let kind):
+                rows.append((entry.range.start, otherRow(
+                    output: "",
+                    sourceName: sourceName,
+                    tapeNumber: tapeNumber,
+                    labelSpan: labelSpan,
+                    range: entry.range,
+                    status: "discarded blank (\(kind.rawValue))",
+                    repeatSeconds: 0,
+                    category: "discarded blank"
+                )))
+            }
+        }
+
+        // A stable order: by start, ties kept as built.
+        let ordered = rows.enumerated().sorted { lhs, rhs in
+            if lhs.element.start != rhs.element.start { return lhs.element.start < rhs.element.start }
+            return lhs.offset < rhs.offset
+        }
+
+        var lines: [String] = [Self.manifestColumns.joined(separator: ",")]
+        for item in ordered {
+            lines.append(item.element.row.map(csvEscaped).joined(separator: ","))
+        }
+        let text = lines.joined(separator: "\n") + "\n"
+
+        // Never replace an earlier run's manifest either.
+        let stem = analysis.sourceURL.deletingPathExtension().lastPathComponent
+        var manifest = directory.appendingPathComponent("\(stem)-manifest.csv")
+        var suffix = 2
+        while FileManager.default.fileExists(atPath: manifest.path) {
+            manifest = directory.appendingPathComponent("\(stem)-manifest (\(suffix)).csv")
+            suffix += 1
+        }
+        try Data(text.utf8).write(to: manifest, options: [.withoutOverwriting])
+    }
+
+    /// A manifest row for a stretch of the tape that is not itself an
+    /// exported file: only its place on the tape and what became of it.
+    private func otherRow(
+        output: String,
+        sourceName: String,
+        tapeNumber: String,
+        labelSpan: String,
+        range: TimeRange,
+        status: String,
+        repeatSeconds: Double,
+        category: String
+    ) -> [String] {
+        let seconds: (Double) -> String = { String(format: "%.3f", $0) }
+        var fields: [String] = []
+        fields.append(output)
+        fields.append(sourceName)
+        fields.append(tapeNumber)
+        fields.append(labelSpan)
+        fields.append(seconds(range.start))
+        fields.append(seconds(range.end))
+        fields.append(seconds(range.duration))
+        fields.append("")
+        fields.append("")
+        fields.append("")
+        fields.append("")
+        fields.append("")
+        fields.append("")
+        fields.append(status)
+        fields.append("")
+        fields.append("")
+        fields.append(seconds(repeatSeconds))
+        fields.append(category)
+        return fields
     }
 
     private func csvEscaped(_ field: String) -> String {
         guard field.contains(",") || field.contains("\"") || field.contains("\n") else { return field }
         return "\"\(field.replacingOccurrences(of: "\"", with: "\"\""))\""
+    }
+}
+
+extension TapeAnalysis {
+    /// Gives a date to every segment that has none, from the readings
+    /// already taken from the picture. Used after review edits, which leave
+    /// a segment whose edges changed without a date. The picture is not read
+    /// again, and a segment the readings do not support stays undated:
+    /// dates are never guessed.
+    public func datingUndatedSegments() -> TapeAnalysis {
+        var copy = self
+        for index in copy.segments.indices where copy.segments[index].date == nil {
+            let segment = copy.segments[index]
+            var inside: [StampObservation] = []
+            for observation in observations {
+                if observation.time >= segment.start && observation.time <= segment.end {
+                    inside.append(observation)
+                }
+            }
+            copy.segments[index].date = DateResolver.resolve(
+                observations: inside,
+                filenameRange: dateRange
+            )
+        }
+        return copy
     }
 }

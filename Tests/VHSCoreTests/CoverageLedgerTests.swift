@@ -213,4 +213,86 @@ final class CoverageLedgerTests: XCTestCase {
         XCTAssertEqual(excluded.count, 1)
         XCTAssertEqual(excluded[0].range.end, 123, accuracy: 0.001)
     }
+
+    // MARK: - Repeated footage
+
+    private func plainSegment(_ start: Double, _ end: Double) -> Segment {
+        Segment(start: start, end: end, startReason: .userCut, endReason: .userCut)
+    }
+
+    func testCutWithNoGapRepeatsTheFootageFromTheKeyframeBeforeIt() {
+        let segments = [plainSegment(0, 60), plainSegment(60, 120)]
+        let ranges = CoverageLedger.repeatedRanges(
+            for: segments[1],
+            among: segments,
+            keyframes: [0, 30, 58, 90]
+        )
+        XCTAssertEqual(ranges.count, 1)
+        XCTAssertEqual(ranges[0].start, 58, accuracy: 1e-9)
+        XCTAssertEqual(ranges[0].end, 60, accuracy: 1e-9)
+    }
+
+    func testKeyframeInsideTheGapRepeatsNothing() {
+        // The first segment ends at 58 and the second starts at 62; the
+        // keyframe at 60 lies in blank tape between them.
+        let segments = [plainSegment(0, 58), plainSegment(62, 120)]
+        let ranges = CoverageLedger.repeatedRanges(
+            for: segments[1],
+            among: segments,
+            keyframes: [0, 30, 60, 90]
+        )
+        XCTAssertTrue(ranges.isEmpty)
+    }
+
+    func testKeyframeBeforeTheGapRepeatsOnlyTheTailOfTheEarlierSegment() {
+        let segments = [plainSegment(0, 58), plainSegment(62, 120)]
+        let ranges = CoverageLedger.repeatedRanges(
+            for: segments[1],
+            among: segments,
+            keyframes: [0, 55]
+        )
+        XCTAssertEqual(ranges.count, 1)
+        XCTAssertEqual(ranges[0].start, 55, accuracy: 1e-9)
+        XCTAssertEqual(ranges[0].end, 58, accuracy: 1e-9)
+    }
+
+    func testSegmentStartingOnAKeyframeOrAtTheStartRepeatsNothing() {
+        let segments = [plainSegment(0, 60), plainSegment(60, 120)]
+        let keyframes = [0.0, 30.0, 60.0]
+        XCTAssertTrue(CoverageLedger.repeatedRanges(for: segments[0], among: segments, keyframes: keyframes).isEmpty)
+        XCTAssertTrue(CoverageLedger.repeatedRanges(for: segments[1], among: segments, keyframes: keyframes).isEmpty)
+        XCTAssertTrue(CoverageLedger.repeatedRanges(for: segments[1], among: segments, keyframes: []).isEmpty)
+    }
+
+    func testLeadInReachingBackOverTwoSegmentsRepeatsBoth() {
+        let segments = [plainSegment(0, 40), plainSegment(40, 50), plainSegment(50, 100)]
+        let ranges = CoverageLedger.repeatedRanges(
+            for: segments[2],
+            among: segments,
+            keyframes: [0, 35]
+        )
+        XCTAssertEqual(ranges.count, 2)
+        XCTAssertEqual(ranges[0].start, 35, accuracy: 1e-9)
+        XCTAssertEqual(ranges[0].end, 40, accuracy: 1e-9)
+        XCTAssertEqual(ranges[1].start, 40, accuracy: 1e-9)
+        XCTAssertEqual(ranges[1].end, 50, accuracy: 1e-9)
+    }
+
+    func testDeclaredRepeatIsNotCountedAsASecondClaim() {
+        let segments = [plainSegment(0, 60), plainSegment(60, 120)]
+        let repeated = [TimeRange(start: 58, end: 60)]
+        let result = CoverageLedger.build(duration: 120, segments: segments, gaps: [], repeats: repeated)
+
+        assertTiles(result)
+        let repeats = result.entries.filter { $0.kind == .repeatedFootage }
+        XCTAssertEqual(repeats.count, 1)
+        XCTAssertEqual(repeats[0].range, TimeRange(start: 58, end: 60))
+    }
+
+    func testOverlapBetweenSegmentsIsStillReportedWhateverIsDeclared() {
+        let segments = [plainSegment(0, 62), plainSegment(60, 120)]
+        let repeated = [TimeRange(start: 58, end: 60)]
+        let result = CoverageLedger.build(duration: 120, segments: segments, gaps: [], repeats: repeated)
+        XCTAssertFalse(result.check().doublyCovered.isEmpty)
+    }
 }

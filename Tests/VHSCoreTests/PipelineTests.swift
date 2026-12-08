@@ -293,4 +293,46 @@ final class PipelineTests: XCTestCase {
         XCTAssertEqual(hole.end, 120, accuracy: 1e-6)
         XCTAssertGreaterThan(hole.duration, 50)
     }
+
+    // MARK: - Dates after review edits
+
+    func testAnalysisKeepsTheReadingsItDatedFrom() async throws {
+        let analysis = try await analyseClockJumpTape(applying: false)
+        XCTAssertEqual(analysis.observations.count, 4)
+    }
+
+    func testSegmentsMadeByAnEditAreDatedFromTheReadingsAlreadyTaken() async throws {
+        let analysis = try await analyseClockJumpTape(applying: false)
+        let edited = TapeEditor.apply([.acceptSuggestion(at: 45)], to: analysis)
+
+        // The edit changed both segments' edges, so neither has a date yet.
+        XCTAssertEqual(edited.analysis.segments.count, 2)
+        XCTAssertNil(edited.analysis.segments[0].date)
+        XCTAssertNil(edited.analysis.segments[1].date)
+
+        let dated = edited.analysis.datingUndatedSegments()
+        XCTAssertEqual(dated.segments[0].date?.stamp.isoDate, "1992-04-05")
+        XCTAssertEqual(dated.segments[1].date?.stamp.isoDate, "1992-04-06")
+        XCTAssertEqual(dated.segments[0].date?.source, .burnIn)
+        XCTAssertTrue(dated.ledger.check().isClean)
+    }
+
+    func testASegmentTheReadingsDoNotSupportStaysUndated() async throws {
+        var analysis = try await analyseClockJumpTape(applying: false)
+        // Only one reading falls in the second half, and one is not enough.
+        analysis.observations = analysis.observations.filter { $0.time != 80 }
+        let edited = TapeEditor.apply([.acceptSuggestion(at: 45)], to: analysis)
+
+        let dated = edited.analysis.datingUndatedSegments()
+        XCTAssertEqual(dated.segments[0].date?.stamp.isoDate, "1992-04-05")
+        XCTAssertNil(dated.segments[1].date)
+    }
+
+    func testASegmentThatAlreadyHasADateKeepsIt() async throws {
+        var analysis = try await analyseClockJumpTape(applying: true)
+        let before = analysis.segments[0].date
+        XCTAssertNotNil(before)
+        analysis.observations = []
+        XCTAssertEqual(analysis.datingUndatedSegments().segments[0].date, before)
+    }
 }

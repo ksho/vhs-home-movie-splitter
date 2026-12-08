@@ -42,6 +42,13 @@ public struct AVFoundationBackend: MediaBackend {
         let audioTracks = try await asset.loadTracks(withMediaType: .audio)
 
         let codec = formats.first.map { fourCCString(CMFormatDescriptionGetMediaSubType($0)) } ?? "????"
+        var audioCodec: String?
+        if let audioTrack = audioTracks.first {
+            let audioFormats = try await audioTrack.load(.formatDescriptions)
+            if let first = audioFormats.first {
+                audioCodec = fourCCString(CMFormatDescriptionGetMediaSubType(first))
+            }
+        }
 
         return MediaInfo(
             duration: duration.seconds,
@@ -50,18 +57,29 @@ public struct AVFoundationBackend: MediaBackend {
             height: Int(abs(size.height)),
             nominalFrameRate: Double(frameRate),
             hasAudio: !audioTracks.isEmpty,
-            passthroughFileExtension: Self.passthroughExtension(for: codec),
-            creationDate: try? await Self.creationDate(of: asset, url: url)
+            passthroughFileExtension: Self.passthroughExtension(for: codec, audioCodec: audioCodec),
+            creationDate: try? await Self.creationDate(of: asset, url: url),
+            audioCodec: audioCodec
         )
     }
 
-    /// A container that can legally hold this codec without transcoding.
+    /// A container that can legally hold this video and this audio without
+    /// transcoding.
     ///
-    /// `.mp4` only accepts a short list; `.mov` accepts essentially anything
-    /// AVFoundation can read, so it is the fallback rather than a failure.
-    static func passthroughExtension(for codec: String) -> String {
+    /// `.mp4` only accepts short lists of each; `.mov` accepts essentially
+    /// anything AVFoundation can read, so it is the fallback rather than a
+    /// failure. A source with no audio is judged on its video alone.
+    static func passthroughExtension(for codec: String, audioCodec: String? = nil) -> String {
         switch codec.lowercased() {
         case "avc1", "h264", "hvc1", "hev1", "mp4v", "mp4a":
+            break
+        default:
+            return "mov"
+        }
+        guard let audioCodec else { return "mp4" }
+        let audio = audioCodec.trimmingCharacters(in: .whitespaces).lowercased()
+        switch audio {
+        case "aac", "mp4a", ".mp3", "ac-3", "ec-3", "alac":
             return "mp4"
         default:
             return "mov"
@@ -396,12 +414,44 @@ public struct AVFoundationBackend: MediaBackend {
 
     // MARK: - Export
 
+    public func prepareExport(url: URL, info: MediaInfo, fileExtension: String) async throws {
+        let wanted = Self.fileType(forExtension: fileExtension)
+        var summary = info.videoCodec
+        if let audioCodec = info.audioCodec {
+            summary += " video with \(audioCodec) audio"
+        }
+
+        let asset = AVURLAsset(url: url)
+        guard let session = AVAssetExportSession(
+            asset: asset,
+            presetName: AVAssetExportPresetPassthrough
+        ) else {
+            throw VHSError.unsupportedForPassthrough(summary)
+        }
+        // An empty answer means the session could not say, not that nothing
+        // fits; only a list that leaves the container out is a refusal.
+        let supported = session.supportedFileTypes
+        if !supported.isEmpty && !supported.contains(wanted) {
+            throw VHSError.unsupportedForPassthrough(summary)
+        }
+    }
+
+    static func fileType(forExtension fileExtension: String) -> AVFileType {
+        return fileExtension.lowercased() == "mp4" ? .mp4 : .mov
+    }
+
+    public func keyframeTimes(url: URL) async throws -> [Double] {
+        return try await CutExperiment().keyframeTimes(of: url)
+    }
+
     public func exportSegment(
         url: URL,
         start: Double,
         end: Double,
         to output: URL
     ) async throws {
+        try Task.checkCancellation()
+
         let asset = AVURLAsset(url: url)
         guard let session = AVAssetExportSession(
             asset: asset,
@@ -410,8 +460,6 @@ public struct AVFoundationBackend: MediaBackend {
             throw VHSError.exportFailed("Could not create a passthrough export session.")
         }
 
-        let fileType: AVFileType = output.pathExtension.lowercased() == "mp4" ? .mp4 : .mov
-
         // Never overwrite. The caller picks a free name; if one is taken
         // anyway, failing is better than destroying someone's file.
         if FileManager.default.fileExists(atPath: output.path) {
@@ -419,31 +467,118 @@ public struct AVFoundationBackend: MediaBackend {
         }
 
         session.outputURL = output
-        session.outputFileType = fileType
-        // Passthrough snaps these to the nearest sync samples, which is the
-        // finest granularity available without re-encoding — and the reason
-        // the analysis pass does not bother sampling more finely than this.
+        session.outputFileType = Self.fileType(forExtension: output.pathExtension)
+        // The range is the cut as wanted. A start between keyframes makes the
+        // session store the footage from the keyframe before it and hide the
+        // lead-in with an edit list, so a player shows exactly the range and
+        // nothing is dropped (see docs/export-accuracy.md). The fine time
+        // scale matches what was measured there.
         session.timeRange = CMTimeRange(
-            start: CMTime(seconds: start, preferredTimescale: 600),
-            end: CMTime(seconds: end, preferredTimescale: 600)
+            start: CMTime(seconds: start, preferredTimescale: 6000),
+            end: CMTime(seconds: end, preferredTimescale: 6000)
         )
 
-        await withCheckedContinuation { continuation in
-            session.exportAsynchronously {
-                continuation.resume()
+        let box = ExportSessionBox(session)
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                box.session.exportAsynchronously {
+                    continuation.resume()
+                }
             }
+        } onCancel: {
+            box.session.cancelExport()
         }
 
-        switch session.status {
-        case .completed:
+        if session.status == .completed && !Task.isCancelled {
             return
-        case .cancelled:
-            throw VHSError.exportFailed("Export was cancelled.")
-        default:
-            throw VHSError.exportFailed(
-                session.error?.localizedDescription ?? "Unknown export failure."
+        }
+        // Whatever stopped it, no half-written file may stay behind.
+        try? FileManager.default.removeItem(at: output)
+        if Task.isCancelled || session.status == .cancelled {
+            throw CancellationError()
+        }
+        throw VHSError.exportFailed(
+            session.error?.localizedDescription ?? "Unknown export failure."
+        )
+    }
+
+    public func verifyExport(
+        of output: URL,
+        source: MediaInfo,
+        start: Double,
+        end: Double,
+        storedStart: Double
+    ) async -> ExportCheck {
+        let asset = AVURLAsset(url: output)
+        var hasVideo = false
+        var videoReadable = false
+        var hasAudio = false
+        var duration = 0.0
+        var videoStart = 0.0
+
+        do {
+            let videoTracks = try await asset.loadTracks(withMediaType: .video)
+            let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+            hasVideo = !videoTracks.isEmpty
+            hasAudio = !audioTracks.isEmpty
+            duration = try await asset.load(.duration).seconds
+            if let track = videoTracks.first {
+                videoReadable = Self.firstSampleIsReadable(asset: asset, track: track)
+                let edits = try await track.load(.segments)
+                if let first = edits.first {
+                    let mapping = first.timeMapping
+                    if first.isEmpty {
+                        // Footage that begins after an empty stretch starts late.
+                        videoStart = mapping.target.start.seconds + mapping.target.duration.seconds
+                    } else {
+                        videoStart = mapping.target.start.seconds
+                    }
+                }
+            }
+        } catch {
+            return ExportCheck(
+                passed: false,
+                detail: "the file could not be reopened: \(error.localizedDescription)"
             )
         }
+
+        var frameDuration = 1.0 / 25.0
+        if source.nominalFrameRate > 1 {
+            frameDuration = 1.0 / source.nominalFrameRate
+        }
+        return ExportCheck.evaluate(
+            hasVideo: hasVideo,
+            videoReadable: videoReadable,
+            hasAudio: hasAudio,
+            sourceHasAudio: source.hasAudio,
+            duration: duration,
+            videoStart: videoStart,
+            shownDuration: end - start,
+            storedDuration: end - storedStart,
+            frameDuration: frameDuration
+        )
+    }
+
+    // A blocking read, so it lives in a synchronous function.
+    private static func firstSampleIsReadable(asset: AVAsset, track: AVAssetTrack) -> Bool {
+        guard let reader = try? AVAssetReader(asset: asset) else { return false }
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
+        guard reader.canAdd(output) else { return false }
+        reader.add(output)
+        guard reader.startReading() else { return false }
+        let found = output.copyNextSampleBuffer() != nil
+        reader.cancelReading()
+        return found
+    }
+}
+
+/// Lets the cancellation handler, which may run on any thread, reach the
+/// session it must stop.
+private final class ExportSessionBox: @unchecked Sendable {
+    let session: AVAssetExportSession
+
+    init(_ session: AVAssetExportSession) {
+        self.session = session
     }
 }
 

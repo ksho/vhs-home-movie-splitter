@@ -381,7 +381,22 @@ struct Split: AsyncParsableCommand {
         for failure in failures {
             print("  FAILED \(failure.outputURL.lastPathComponent): \(failure.errorDescription ?? "unknown")")
         }
-        if !failures.isEmpty { throw ExitCode.failure }
+
+        var unverified: [ExportResult] = []
+        for result in results where result.succeeded {
+            if let check = result.verification, !check.passed {
+                unverified.append(result)
+            }
+            if result.repeatedSeconds > 0.05 {
+                let text = String(format: "%.1f", result.repeatedSeconds)
+                print("  \(result.outputURL.lastPathComponent) also stores \(text)s of the recording before it (hidden by players that honour edit lists)")
+            }
+        }
+        for result in unverified {
+            let detail = result.verification?.detail ?? "unknown"
+            print("  CHECK FAILED \(result.outputURL.lastPathComponent): \(detail)")
+        }
+        if !failures.isEmpty || !unverified.isEmpty { throw ExitCode.failure }
     }
 }
 
@@ -446,7 +461,9 @@ func analyseApplyingSession(
             print("  \(describeEdit(edit))")
         }
     }
-    return edited.analysis
+    // Edits leave a segment whose edges moved without a date; the readings
+    // already taken give it one back where they support it.
+    return edited.analysis.datingUndatedSegments()
 }
 
 func describeEdit(_ edit: TapeEdit) -> String {
@@ -547,6 +564,7 @@ func printAnalysisReport(_ analysis: TapeAnalysis, suggestionsApplied: Bool) -> 
         case .exported: exported += entry.range.duration
         case .excludedByUser: excluded += entry.range.duration
         case .discardedBlank: blank += entry.range.duration
+        case .repeatedFootage: break
         }
     }
     print("  exported         \(formatDuration(exported))")

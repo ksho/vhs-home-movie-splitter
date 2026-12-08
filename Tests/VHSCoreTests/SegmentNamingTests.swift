@@ -181,4 +181,94 @@ final class SegmentNamingTests: XCTestCase {
         )
         XCTAssertEqual(try Data(contentsOf: existing), Data("original".utf8))
     }
+
+    // MARK: - Names typed in during review
+
+    private func named(_ name: String?, date: DatedStamp? = nil) -> Segment {
+        var result = segment(date: date)
+        result.name = name
+        return result
+    }
+
+    func testTypedNameReplacesTheDateAndKeepsThePosition() {
+        let names = namer.filenames(
+            for: [
+                segment(date: dated(1992, 4, 5)),
+                named("Grandma's birthday", date: dated(1992, 4, 6)),
+                named("Beach"),
+            ],
+            fileExtension: "mp4",
+            sourceName: tapeName
+        )
+        XCTAssertEqual(names, [
+            "1992-04-05 - 01.mp4",
+            "Grandma's birthday - 02.mp4",
+            "Beach - 03.mp4",
+        ])
+    }
+
+    func testTypedNameIsMadeSafeForAFilename() {
+        let names = namer.filenames(
+            for: [named("Trip: Hawaii / day 1"), named("  ..secret\u{7}\n  ")],
+            fileExtension: "mp4",
+            sourceName: tapeName
+        )
+        XCTAssertEqual(names, ["Trip- Hawaii - day 1 - 01.mp4", "secret - 02.mp4"])
+    }
+
+    func testVeryLongTypedNameIsShortened() {
+        let long = String(repeating: "a", count: 300)
+        let names = namer.filenames(for: [named(long)], fileExtension: "mp4", sourceName: tapeName)
+        XCTAssertEqual(names, [String(repeating: "a", count: SegmentNamer.longestName) + " - 01.mp4"])
+    }
+
+    func testTypedNameWithNothingUsableFallsBackToTheDateOrTheSource() {
+        let names = namer.filenames(
+            for: [named("...", date: dated(1992, 4, 5)), named("///"), named(nil)],
+            fileExtension: "mp4",
+            sourceName: tapeName
+        )
+        // A slash becomes a dash, which is something, so only the dots go.
+        XCTAssertEqual(names, [
+            "1992-04-05 - 01.mp4",
+            "--- - 02.mp4",
+            "\(tapeName) - 03.mp4",
+        ])
+    }
+
+    func testTwoSegmentsWithTheSameNameStayDistinct() {
+        let names = namer.filenames(
+            for: [named("Party"), named("Party")],
+            fileExtension: "mp4",
+            sourceName: tapeName
+        )
+        XCTAssertEqual(Set(names).count, 2)
+    }
+
+    func testDryRunAndExportBothUseTheTypedName() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vhs-naming-typed-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = URL(fileURLWithPath: "/tapes/\(tapeName).mp4")
+        let info = try await FakeMediaBackend(duration: 120).probe(source)
+        let analysis = TapeAnalysis(
+            sourceURL: source,
+            info: info,
+            samples: [],
+            segments: [
+                named("First day", date: dated(1992, 4, 5)),
+                named(nil),
+            ]
+        )
+
+        let dryRun = namer.outputFilenames(for: analysis, in: directory)
+        XCTAssertEqual(dryRun.first, "First day - 01.mp4")
+
+        let results = try await SplitterPipeline(backend: FakeMediaBackend(duration: 120)).export(
+            analysis: analysis,
+            to: directory
+        )
+        XCTAssertEqual(results.map { $0.outputURL.lastPathComponent }.sorted(), dryRun.sorted())
+    }
 }

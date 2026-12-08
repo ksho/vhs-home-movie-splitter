@@ -27,6 +27,11 @@ public struct CoverageLedger: Equatable, Sendable {
         case excludedByUser
         /// Dead tape between recordings, of the kind the detector found.
         case discardedBlank(FrameClass)
+        /// Footage an exported file stores a second time, because it had to
+        /// start on the keyframe before its cut. The one declared overlap:
+        /// the time is also in the entry that owns it, and the check does
+        /// not count it as a second claim.
+        case repeatedFootage
     }
 
     public struct Entry: Equatable, Sendable {
@@ -74,7 +79,8 @@ public struct CoverageLedger: Equatable, Sendable {
         duration: Double,
         segments: [Segment],
         gaps: [Gap],
-        holes: [TimeRange] = []
+        holes: [TimeRange] = [],
+        repeats: [TimeRange] = []
     ) -> CoverageLedger {
         var entries: [Entry] = []
 
@@ -97,8 +103,46 @@ public struct CoverageLedger: Equatable, Sendable {
             }
         }
 
+        for repeated in repeats where repeated.duration > 0 {
+            entries.append(Entry(range: repeated, kind: .repeatedFootage))
+        }
+
         entries.sort { $0.range.start < $1.range.start }
         return CoverageLedger(duration: duration, entries: entries, holes: holes)
+    }
+
+    /// The stretches of earlier footage that `segment`'s file also stores.
+    ///
+    /// A file cut by copying starts on the keyframe at or before its start,
+    /// so it carries whatever lies between that keyframe and the cut. That is
+    /// footage of an earlier segment only where the keyframe falls before
+    /// that segment's end; a keyframe inside blank tape repeats nothing.
+    /// `keyframes` are the source's keyframe times, ascending.
+    public static func repeatedRanges(
+        for segment: Segment,
+        among segments: [Segment],
+        keyframes: [Double]
+    ) -> [TimeRange] {
+        let slack = 0.001
+        guard segment.start > slack else { return [] }
+
+        var keyframe: Double?
+        for time in keyframes {
+            if time > segment.start + slack { break }
+            keyframe = time
+        }
+        guard let keyframe, segment.start - keyframe > slack else { return [] }
+
+        var ranges: [TimeRange] = []
+        for other in segments where other.start < segment.start {
+            let low = max(keyframe, other.start)
+            let high = min(segment.start, other.end)
+            if high - low > slack {
+                ranges.append(TimeRange(start: low, end: high))
+            }
+        }
+        ranges.sort { $0.start < $1.start }
+        return ranges
     }
 
     /// Finds the time from 0 to the file's duration that no entry accounts
@@ -106,6 +150,9 @@ public struct CoverageLedger: Equatable, Sendable {
     public func check(tolerance: Double = 1e-6) -> Report {
         var ranges: [TimeRange] = []
         for entry in entries {
+            // A declared repeat sits on top of an entry that already
+            // accounts for the time.
+            if entry.kind == .repeatedFootage { continue }
             let start = max(entry.range.start, 0)
             let end = min(entry.range.end, duration)
             if end > start {

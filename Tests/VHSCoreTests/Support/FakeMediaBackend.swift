@@ -37,6 +37,16 @@ struct FakeMediaBackend: MediaBackend {
     /// Whether the tape has an audio track. When it does, picture carries
     /// sound and a stretch carries sound only if marked `loud`.
     var hasAudio: Bool
+    /// Keyframe times the source reports, ascending.
+    var keyframes: [Double] = []
+    /// When set, the source cannot be copied into any container.
+    var refusesPassthrough = false
+    /// What reopening an exported file is said to find.
+    var verification = ExportCheck(passed: true)
+    /// When set, an export writes some bytes and then waits, as a long copy
+    /// would, until its task is cancelled. The partial file is left where it
+    /// is: removing it is the pipeline's job.
+    var holdsExportOpen = false
 
     init(
         duration: Double,
@@ -158,7 +168,28 @@ struct FakeMediaBackend: MediaBackend {
         bottomStripFraction: Double
     ) async throws -> [OCRFrame] { [] }
 
+    func keyframeTimes(url: URL) async throws -> [Double] { keyframes }
+
+    func prepareExport(url: URL, info: MediaInfo, fileExtension: String) async throws {
+        if refusesPassthrough {
+            throw VHSError.unsupportedForPassthrough(info.videoCodec)
+        }
+    }
+
     func exportSegment(url: URL, start: Double, end: Double, to output: URL) async throws {
         FileManager.default.createFile(atPath: output.path, contents: Data("segment".utf8))
+        if holdsExportOpen {
+            try await Task.sleep(nanoseconds: 60_000_000_000)
+        }
+    }
+
+    func verifyExport(
+        of output: URL,
+        source: MediaInfo,
+        start: Double,
+        end: Double,
+        storedStart: Double
+    ) async -> ExportCheck {
+        verification
     }
 }

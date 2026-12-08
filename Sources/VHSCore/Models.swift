@@ -328,6 +328,10 @@ public struct MediaInfo: Codable, Equatable, Sendable {
     /// hold this codec without re-encoding.
     public var passthroughFileExtension: String
     public var creationDate: Date?
+    /// Four-character code of the first audio track's format, when there is
+    /// one. Part of choosing a container, since an MP4 cannot hold every
+    /// kind of audio. Nil in analyses cached before it was recorded.
+    public var audioCodec: String?
 
     public init(
         duration: Double,
@@ -337,7 +341,8 @@ public struct MediaInfo: Codable, Equatable, Sendable {
         nominalFrameRate: Double,
         hasAudio: Bool,
         passthroughFileExtension: String,
-        creationDate: Date? = nil
+        creationDate: Date? = nil,
+        audioCodec: String? = nil
     ) {
         self.duration = duration
         self.videoCodec = videoCodec
@@ -347,6 +352,7 @@ public struct MediaInfo: Codable, Equatable, Sendable {
         self.hasAudio = hasAudio
         self.passthroughFileExtension = passthroughFileExtension
         self.creationDate = creationDate
+        self.audioCodec = audioCodec
     }
 }
 
@@ -369,6 +375,16 @@ public struct TapeAnalysis: Codable, Sendable {
     /// Stretches the samples say nothing about. They are never treated as
     /// blank, and any of them means the tape was not fully analysed.
     public var holes: [TimeRange]
+    /// Every burned-in reading taken from the picture: the whole-tape sweep
+    /// and the frames read to date each segment. Kept so that segments whose
+    /// edges change after review can be dated again from what was already
+    /// read, without reading the picture a second time. Not saved with the
+    /// analysis.
+    public var observations: [StampObservation] = []
+
+    private enum CodingKeys: String, CodingKey {
+        case sourceURL, info, samples, segments, tapeNumber, dateRange, suggestedCuts, gaps, holes
+    }
 
     public init(
         sourceURL: URL,
@@ -379,7 +395,8 @@ public struct TapeAnalysis: Codable, Sendable {
         dateRange: FilenameDateRange? = nil,
         suggestedCuts: [SuggestedCut] = [],
         gaps: [Gap] = [],
-        holes: [TimeRange] = []
+        holes: [TimeRange] = [],
+        observations: [StampObservation] = []
     ) {
         self.sourceURL = sourceURL
         self.info = info
@@ -390,6 +407,7 @@ public struct TapeAnalysis: Codable, Sendable {
         self.suggestedCuts = suggestedCuts
         self.gaps = gaps
         self.holes = holes
+        self.observations = observations
     }
 
     /// True when some of the file could not be analysed.
@@ -398,14 +416,78 @@ public struct TapeAnalysis: Codable, Sendable {
     /// Where every second of the file went, measured against the file's own
     /// duration rather than the last sample.
     public var ledger: CoverageLedger {
-        CoverageLedger.build(duration: info.duration, segments: segments, gaps: gaps, holes: holes)
-    }}
+        ledger(repeats: [])
+    }
+
+    /// The same account with the footage that exported files repeat declared
+    /// in it. Only an export knows where its files really start.
+    public func ledger(repeats: [TimeRange]) -> CoverageLedger {
+        CoverageLedger.build(
+            duration: info.duration,
+            segments: segments,
+            gaps: gaps,
+            holes: holes,
+            repeats: repeats
+        )
+    }
+}
+
+/// What reopening an exported file found.
+public struct ExportCheck: Equatable, Sendable {
+    public var passed: Bool
+    /// What was wrong, in words; empty when the file passed.
+    public var detail: String
+
+    public init(passed: Bool, detail: String = "") {
+        self.passed = passed
+        self.detail = detail
+    }
+
+    /// The judgement itself, kept apart from reading the file so it can be
+    /// tested without one. `frameDuration` sets how much slack a start or a
+    /// length gets: a player may show one frame more at either edge.
+    static func evaluate(
+        hasVideo: Bool,
+        videoReadable: Bool,
+        hasAudio: Bool,
+        sourceHasAudio: Bool,
+        duration: Double,
+        videoStart: Double,
+        shownDuration: Double,
+        storedDuration: Double,
+        frameDuration: Double
+    ) -> ExportCheck {
+        var problems: [String] = []
+        let tolerance = 2.0 * frameDuration + 0.1
+
+        if !hasVideo {
+            problems.append("no video track")
+        } else if !videoReadable {
+            problems.append("the video cannot be read")
+        }
+        if sourceHasAudio && !hasAudio {
+            problems.append("no audio track, though the source has one")
+        }
+        if hasVideo && abs(videoStart) > tolerance {
+            problems.append(String(format: "video starts %.3fs late", videoStart))
+        }
+        // A file that keeps its lead-in without hiding it is as long as the
+        // stored range; one that hides it is as long as the shown range.
+        let nearShown = abs(duration - shownDuration) <= tolerance
+        let nearStored = abs(duration - storedDuration) <= tolerance
+        if !nearShown && !nearStored {
+            problems.append(String(format: "lasts %.3fs, expected %.3fs", duration, shownDuration))
+        }
+        return ExportCheck(passed: problems.isEmpty, detail: problems.joined(separator: "; "))
+    }
+}
 
 public enum VHSError: LocalizedError {
     case unreadableAsset(URL, String)
     case noVideoTrack(URL)
     case unsupportedForPassthrough(String)
     case exportFailed(String)
+    case insufficientSpace(needed: Int64, available: Int64)
 
     public var errorDescription: String? {
         switch self {
@@ -421,6 +503,11 @@ public enum VHSError: LocalizedError {
             return "Cannot copy \(codec) into a supported container without re-encoding."
         case .exportFailed(let detail):
             return "Export failed: \(detail)"
+        case .insufficientSpace(let needed, let available):
+            let formatter = ByteCountFormatter()
+            let neededText = formatter.string(fromByteCount: needed)
+            let availableText = formatter.string(fromByteCount: available)
+            return "Not enough free space to export: the source is \(neededText) and only \(availableText) is free. Nothing was written."
         }
     }
 }

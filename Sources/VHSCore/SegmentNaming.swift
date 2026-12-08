@@ -12,6 +12,11 @@ import Foundation
 ///
 ///     08. Home Movies 7-6-90 - 12-12-90 - 03.mp4
 ///
+/// A segment a person has named keeps that name in place of the date or the
+/// source name:
+///
+///     Grandma's birthday - 03.mp4
+///
 /// No guessed dates. The number is always the segment's position on the tape,
 /// so files from one tape keep their order whichever form their name takes.
 public struct SegmentNamer {
@@ -32,7 +37,14 @@ public struct SegmentNamer {
         let fallback = Self.sanitised(sourceName) ?? "Untitled"
 
         for (offset, segment) in segments.enumerated() {
-            let label = Self.readDate(of: segment)?.isoDate ?? fallback
+            // A typed name wins, then a date that was read, then the source.
+            var label = fallback
+            if let dateLabel = Self.readDate(of: segment)?.isoDate {
+                label = dateLabel
+            }
+            if let typed = Self.sanitisedName(segment.name) {
+                label = typed
+            }
             let base = "\(label) - " + String(format: "%0\(width)d", offset + 1)
 
             var candidate = "\(base).\(fileExtension)"
@@ -68,6 +80,22 @@ public struct SegmentNamer {
         switch date.source {
         case .burnIn, .manual: return date.stamp
         }
+    }
+
+    /// The longest a typed name may be, in characters, so the whole filename
+    /// stays well inside what the file system allows.
+    static let longestName = 100
+
+    /// A name typed in during review, made safe to use as a filename. Nil when
+    /// nothing usable is left, so the segment falls back to its date or the
+    /// source name.
+    static func sanitisedName(_ name: String?) -> String? {
+        guard let name else { return nil }
+        let printable = String(name.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) })
+        guard let cleaned = sanitised(printable) else { return nil }
+        if cleaned.count <= longestName { return cleaned }
+        let cut = String(cleaned.prefix(longestName))
+        return cut.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// A source name made safe to reuse as a filename. Only the characters a
