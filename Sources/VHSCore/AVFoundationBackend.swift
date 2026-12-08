@@ -331,8 +331,8 @@ public struct AVFoundationBackend: MediaBackend {
         // Half a sample interval of slack lets the generator return the
         // nearest keyframe instead of decoding forward to an exact frame.
         // On typical VHS captures that keeps this pass close to I-frame-only,
-        // which is where the speed comes from — and since export snaps to
-        // keyframes anyway, nothing downstream can use finer precision.
+        // which is where the speed comes from. Gap edges found here are only
+        // approximate; the dense pass sharpens each one to the frame later.
         let tolerance = CMTime(seconds: 0.5 / max(0.1, settings.samplesPerSecond), preferredTimescale: 600)
         generator.requestedTimeToleranceBefore = tolerance
         generator.requestedTimeToleranceAfter = tolerance
