@@ -336,8 +336,8 @@ public struct SplitterPipeline: Sendable {
         if gap.end < info.duration {
             // The coarse frame nearest the last blank sample may lie half an
             // interval away, so picture can already be back at that sample's
-            // time. The window opens half an interval earlier, inside the blank.
-            let low = max(gap.midpoint, start, gap.end - spacing - spacing / 2)
+            // time. The window opens a whole interval earlier, inside the blank.
+            let low = max(gap.midpoint, start, gap.end - 2 * spacing)
             let high = min(gap.end + spacing / 2, info.duration)
             if high > low {
                 let dense = try await backend.denseSamples(

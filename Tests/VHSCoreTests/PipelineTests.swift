@@ -277,8 +277,8 @@ final class PipelineTests: XCTestCase {
     func testPictureBackBeforeTheLastBlankSampleIsNotBookedAsBlank() async throws {
         // The coarse frames really come from half a second earlier than their
         // stated times, so the coarse grid still calls 64.5 blank although
-        // picture came back at 64.1. The end-edge window opens at 64.25, and
-        // its first frame is already picture.
+        // picture came back at 64.1. The end-edge window opens early enough
+        // to find where it did.
         var backend = FakeMediaBackend(
             duration: 120,
             stretches: [FakeMediaBackend.Stretch(60.3, 64.1, .black)]
