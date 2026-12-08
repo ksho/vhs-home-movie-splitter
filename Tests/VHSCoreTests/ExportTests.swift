@@ -200,6 +200,37 @@ final class ExportTests: XCTestCase {
         XCTAssertFalse(late.passed)
     }
 
+    func testSegmentWhoseCopyThrowsLeavesNoFileAndTheOtherIsStillWritten() async throws {
+        var backend = FakeMediaBackend(duration: 120)
+        backend.failingSegmentStart = 60
+        let analysis = try await fakeAnalysis(backend: backend, segments: [segment(0, 60), segment(60, 120)])
+        let output = directory.appendingPathComponent("out", isDirectory: true)
+
+        let results = try await scriptedPipeline(backend).export(analysis: analysis, to: output)
+        XCTAssertEqual(results.count, 2)
+
+        let good = results[0]
+        let bad = results[1]
+        XCTAssertTrue(good.succeeded)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: good.outputURL.path))
+
+        XCTAssertFalse(bad.succeeded)
+        XCTAssertNotNil(bad.errorDescription)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: bad.outputURL.path))
+
+        let found = names(in: output)
+        XCTAssertTrue(found.allSatisfy { !$0.hasPrefix(".partial-") }, "\(found)")
+        XCTAssertEqual(found.count, 2, "\(found)")
+
+        let rows = try manifestRows(at: output.appendingPathComponent("tape-manifest.csv"))
+        let failedRows = rows.filter { $0["ledger_category"] == "export_failed" }
+        XCTAssertEqual(failedRows.count, 1)
+        let failedRow = try XCTUnwrap(failedRows.first)
+        XCTAssertTrue((failedRow["status"] ?? "").hasPrefix("failed"), "\(failedRow)")
+        XCTAssertEqual(failedRow["start_seconds"], "60.000")
+        XCTAssertEqual(rows.filter { $0["ledger_category"] == "exported" }.count, 1)
+    }
+
     func testFailedCheckIsReportedInTheManifestAndTheFileIsKept() async throws {
         var backend = FakeMediaBackend(duration: 120)
         backend.verification = ExportCheck.evaluate(
@@ -219,18 +250,49 @@ final class ExportTests: XCTestCase {
         let results = try await scriptedPipeline(backend).export(analysis: analysis, to: output)
         XCTAssertEqual(results.count, 2)
         for result in results {
-            XCTAssertTrue(result.succeeded)
+            let markedName = result.outputURL.lastPathComponent
+            XCTAssertFalse(result.succeeded)
             XCTAssertEqual(result.verification?.passed, false)
+            XCTAssertTrue(markedName.hasPrefix("UNVERIFIED - "), markedName)
             XCTAssertTrue(FileManager.default.fileExists(atPath: result.outputURL.path))
+            XCTAssertTrue((result.errorDescription ?? "").contains("audio"), result.errorDescription ?? "")
+
+            // Nothing is left under the name it would have had.
+            let realName = String(markedName.dropFirst("UNVERIFIED - ".count))
+            let realPath = output.appendingPathComponent(realName).path
+            XCTAssertFalse(FileManager.default.fileExists(atPath: realPath), realName)
         }
 
+        let found = names(in: output)
+        XCTAssertTrue(found.allSatisfy { !$0.hasPrefix(".partial-") }, "\(found)")
+
         let rows = try manifestRows(at: output.appendingPathComponent("tape-manifest.csv"))
-        let exported = rows.filter { $0["ledger_category"] == "exported" }
-        XCTAssertEqual(exported.count, 2)
-        for row in exported {
+        XCTAssertEqual(rows.filter { $0["ledger_category"] == "exported" }.count, 0)
+        let failedRows = rows.filter { $0["ledger_category"] == "export_failed" }
+        XCTAssertEqual(failedRows.count, 2)
+        for row in failedRows {
+            XCTAssertTrue((row["output"] ?? "").hasPrefix("UNVERIFIED - "), "\(row)")
+            XCTAssertTrue((row["status"] ?? "").hasPrefix("failed"), "\(row)")
             XCTAssertTrue((row["verification"] ?? "").hasPrefix("failed"), "\(row)")
             XCTAssertTrue((row["verification"] ?? "").contains("audio"), "\(row)")
         }
+    }
+
+    func testMarkedNameIsNeverTakenFromAFileAlreadyThere() async throws {
+        var backend = FakeMediaBackend(duration: 60)
+        backend.verification = ExportCheck(passed: false, detail: "scripted")
+        let analysis = try await fakeAnalysis(backend: backend, segments: [segment(0, 60)])
+        let output = directory.appendingPathComponent("out", isDirectory: true)
+        let pipeline = scriptedPipeline(backend)
+
+        let first = try await pipeline.export(analysis: analysis, to: output)
+        let second = try await pipeline.export(analysis: analysis, to: output)
+
+        let firstName = first[0].outputURL.lastPathComponent
+        let secondName = second[0].outputURL.lastPathComponent
+        XCTAssertNotEqual(firstName, secondName)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: first[0].outputURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: second[0].outputURL.path))
     }
 
     // MARK: - Nothing damaged

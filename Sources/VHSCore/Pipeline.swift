@@ -312,12 +312,32 @@ public struct SplitterPipeline: Sendable {
                    let edge = GapRefiner.refinedStart(dense: dense, settings: settings.detection),
                    edge < gap.end {
                     start = edge
+                } else if sawPicture {
+                    // Picture is still showing at the window's last frame, so
+                    // the coarse start is too early. When unsure the gap gets
+                    // smaller: it begins after that last frame, never later
+                    // than its own middle.
+                    let sorted = dense.sorted { $0.time < $1.time }
+                    if let last = sorted.last,
+                       GapDetector.classify(last, settings: settings.detection) == .content {
+                        var step = spacing / 2
+                        if sorted.count >= 2 {
+                            step = last.time - sorted[sorted.count - 2].time
+                        }
+                        let later = min(last.time + step, gap.midpoint)
+                        if later > start, later < gap.end {
+                            start = later
+                        }
+                    }
                 }
             }
         }
 
         if gap.end < info.duration {
-            let low = max(gap.midpoint, gap.end - spacing)
+            // The coarse frame nearest the last blank sample may lie half an
+            // interval away, so picture can already be back at that sample's
+            // time. The window opens half an interval earlier, inside the blank.
+            let low = max(gap.midpoint, start, gap.end - spacing - spacing / 2)
             let high = min(gap.end + spacing / 2, info.duration)
             if high > low {
                 let dense = try await backend.denseSamples(
@@ -329,6 +349,12 @@ public struct SplitterPipeline: Sendable {
                 if let edge = GapRefiner.refinedEnd(dense: dense, settings: settings.detection),
                    edge > start {
                     end = edge
+                } else if let first = dense.min(by: { $0.time < $1.time }),
+                          GapDetector.classify(first, settings: settings.detection) == .content,
+                          first.time > start {
+                    // Picture was already back when the window opened, so the
+                    // gap ends there, not at the later coarse sample.
+                    end = first.time
                 }
             }
         }
@@ -458,7 +484,9 @@ public struct SplitterPipeline: Sendable {
     /// folder never holds a half-written file under a real name and a file
     /// that was already there is never touched. Cancelling the calling task
     /// stops the copies and removes their temporary files; completed files
-    /// stay. Throws before writing anything when the source cannot be copied
+    /// stay. A file that fails its check is never deleted and never given its
+    /// real name: it is moved to "UNVERIFIED - <name>" in the same folder, its
+    /// result says it did not succeed, and its manifest row says so. Throws before writing anything when the source cannot be copied
     /// into its container or the destination has less free space than the
     /// source takes.
     public func export(
@@ -584,7 +612,6 @@ public struct SplitterPipeline: Sendable {
     ) async throws -> ExportResult {
         let output = directory.appendingPathComponent(name)
         let temporary = directory.appendingPathComponent(".partial-\(UUID().uuidString)-\(name)")
-
         do {
             try await backend.exportSegment(
                 url: analysis.sourceURL,
@@ -600,6 +627,22 @@ public struct SplitterPipeline: Sendable {
                 end: segment.end,
                 storedStart: storedStart
             )
+
+            if !check.passed {
+                // Never deleted, never under a real name: it gets a plain
+                // marker in front of its name, beside where it would have gone.
+                let marked = Self.unverifiedURL(for: name, in: directory)
+                try FileManager.default.moveItem(at: temporary, to: marked)
+                return ExportResult(
+                    segment: segment,
+                    outputURL: marked,
+                    succeeded: false,
+                    errorDescription: "the file failed its check: \(check.detail)",
+                    verification: check,
+                    repeated: []
+                )
+            }
+
             // Moving never replaces: it fails if the name has been taken.
             try FileManager.default.moveItem(at: temporary, to: output)
             return ExportResult(
@@ -624,6 +667,18 @@ public struct SplitterPipeline: Sendable {
                 repeated: []
             )
         }
+    }
+
+    /// The name a file that failed its check is kept under: "UNVERIFIED - "
+    /// before its name, or "UNVERIFIED (2) - " and so on when that is taken.
+    private static func unverifiedURL(for name: String, in directory: URL) -> URL {
+        var candidate = directory.appendingPathComponent("UNVERIFIED - \(name)")
+        var number = 2
+        while FileManager.default.fileExists(atPath: candidate.path) {
+            candidate = directory.appendingPathComponent("UNVERIFIED (\(number)) - \(name)")
+            number += 1
+        }
+        return candidate
     }
 
     private static let manifestColumns = [
@@ -691,7 +746,7 @@ public struct SplitterPipeline: Sendable {
             fields.append(verification)
             fields.append(segment.isShort ? "yes" : "no")
             fields.append(seconds(result.succeeded ? result.repeatedSeconds : 0))
-            fields.append("exported")
+            fields.append(result.succeeded ? "exported" : "export_failed")
             rows.append((segment.start, fields))
 
             if result.succeeded {

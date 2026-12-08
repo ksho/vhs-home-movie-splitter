@@ -524,6 +524,108 @@ final class GapDetectorTests: XCTestCase {
         XCTAssertEqual(gaps.first?.audio, .silent)
     }
 
+    // MARK: - The first picture after a blank is not snow
+
+    /// Twenty seconds of picture, four black samples, then the first bright
+    /// frame after them (contrasty and very different from black, so it
+    /// classes as noise on its own), then more picture. Every sample carries
+    /// the same audio reading.
+    private func blankThenBrightFrame(audio: Double?) -> (samples: [FrameSample], brightTime: Double) {
+        var samples = tape([Run(look: Look.content, seconds: 20, audio: audio)]).samples
+        for index in 0..<4 {
+            samples.append(
+                FrameSample(
+                    time: 20.0 + Double(index) * 0.5,
+                    meanLuma: Look.black.mean,
+                    stdDevLuma: Look.black.stdDev,
+                    temporalDelta: Look.black.delta,
+                    audioLevel: audio
+                )
+            )
+        }
+        let brightTime = 22.0
+        samples.append(
+            FrameSample(
+                time: brightTime,
+                meanLuma: 0.4,
+                stdDevLuma: 0.25,
+                temporalDelta: 0.3,
+                audioLevel: audio
+            )
+        )
+        for index in 1...20 {
+            samples.append(
+                FrameSample(
+                    time: brightTime + Double(index) * 0.5,
+                    meanLuma: Look.content.mean,
+                    stdDevLuma: Look.content.stdDev,
+                    temporalDelta: Look.content.delta,
+                    audioLevel: audio
+                )
+            )
+        }
+        return (samples, brightTime)
+    }
+
+    func testFirstBrightFrameAfterBlackIsNotPartOfTheGap() throws {
+        let (samples, brightTime) = blankThenBrightFrame(audio: Audio.silent)
+        XCTAssertEqual(GapDetector.classify(samples[44], settings: .default), .noise)
+
+        let gaps = GapDetector.findGaps(in: samples, settings: .default)
+        XCTAssertEqual(gaps.count, 1)
+        let gap = try XCTUnwrap(gaps.first)
+        XCTAssertEqual(gap.kind, .black)
+        XCTAssertEqual(gap.start, 20.0, accuracy: 0.001)
+        XCTAssertLessThanOrEqual(gap.end, brightTime + 0.001)
+    }
+
+    func testFirstBrightFrameAfterBlackWithSoundIsNotAnAutomaticCut() throws {
+        let (samples, brightTime) = blankThenBrightFrame(audio: Audio.loud)
+
+        let gaps = GapDetector.findGaps(in: samples, settings: .default)
+        XCTAssertEqual(gaps.count, 1)
+        let gap = try XCTUnwrap(gaps.first)
+        XCTAssertEqual(gap.kind, .black)
+        XCTAssertEqual(gap.audio, .sound)
+        XCTAssertLessThanOrEqual(gap.end, brightTime + 0.001)
+        XCTAssertFalse(GapDetector.isAutomaticCut(gap, settings: .default))
+    }
+
+    func testSnowRunAfterBlackIsStillANoiseGap() throws {
+        let gap = try onlyGap([
+            Run(look: Look.content, seconds: 20, audio: Audio.loud),
+            Run(look: Look.black, seconds: 1, audio: Audio.silent),
+            Run(look: Look.snow, seconds: 3, audio: Audio.loud),
+            Run(look: Look.content, seconds: 20, audio: Audio.loud),
+        ])
+        XCTAssertEqual(gap.kind, .noise)
+        XCTAssertTrue(GapDetector.isAutomaticCut(gap, settings: .default))
+    }
+
+    // MARK: - The unseen head of the tape
+
+    func testBlankAtALateFirstSampleDoesNotClaimTheUnseenHead() throws {
+        // The first decoded sample is at 10 s: nothing is known about 0...10.
+        var samples = tape([
+            Run(look: Look.snow, seconds: 3),
+            Run(look: Look.content, seconds: 20),
+        ]).samples
+        for index in samples.indices {
+            samples[index].time += 10.0
+        }
+        let duration = 33.0
+
+        let gaps = GapDetector.findGaps(in: samples, settings: .default, duration: duration)
+        XCTAssertEqual(gaps.count, 1)
+        let gap = try XCTUnwrap(gaps.first)
+        XCTAssertEqual(gap.start, 10.0, accuracy: 0.001)
+
+        let segments = GapDetector.partition(gaps: gaps, duration: duration, settings: .default)
+        let first = try XCTUnwrap(segments.first)
+        XCTAssertEqual(first.start, 0.0, accuracy: 0.001)
+        XCTAssertGreaterThan(first.end, 10.0)
+    }
+
     func testAGapSurvivesARoundTrip() throws {
         let round = try JSONDecoder().decode(Gap.self, from: JSONEncoder().encode(
             Gap(start: 1, end: 5, kind: .flatColor, audio: .silent)

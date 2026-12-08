@@ -16,8 +16,11 @@ public enum TapeEdit: Codable, Equatable, Sendable {
     case addCut(at: Double)
     /// Move the cut near `from` to `to`.
     case moveCut(from: Double, to: Double)
-    /// Skip the segment containing `at` on export.
-    case excludeSegment(at: Double)
+    /// Skip the segment containing `at` on export. `start` and `end` are the
+    /// edges the segment had when it was excluded; the exclusion applies only
+    /// to a segment that still has those edges, so it can never leave out a
+    /// larger segment that the original one has since merged into.
+    case excludeSegment(at: Double, start: Double, end: Double)
     /// Undo an exclusion of the segment containing `at`.
     case includeSegment(at: Double)
     /// Name the segment containing `at`. An empty name clears it.
@@ -78,8 +81,10 @@ public enum TapeEditor {
     /// The analysis should be one made without applying suggestions, so its
     /// own segments are only the automatic cuts. Cut edits are applied first,
     /// in log order; edits to segments are then applied to the resulting
-    /// segments, so an exclusion or a name outlives any later change to the
-    /// cuts around it.
+    /// segments, so a name outlives any later change to the cuts around it. An
+    /// exclusion also outlives them, but only while the segment keeps the edges
+    /// it had; once it has merged into another it is orphaned and the footage
+    /// stays included.
     ///
     /// Segments whose edges are unchanged keep their date. A segment whose
     /// edges moved has no date until the dates are read again, because a date
@@ -174,8 +179,14 @@ public enum TapeEditor {
 
         for (editIndex, edit) in edits.enumerated() {
             switch edit {
-            case .excludeSegment(let time):
-                if let found = segmentIndex(segments, at: time) {
+            case .excludeSegment(let time, let start, let end):
+                // Applied only to a segment with the recorded edges. If a
+                // neighbouring cut has since gone, the segment has merged into
+                // a larger one, and leaving that out would drop footage the
+                // edit never named.
+                if let found = segmentIndex(segments, at: time),
+                   abs(segments[found].start - start) <= matchTolerance,
+                   abs(segments[found].end - end) <= matchTolerance {
                     segments[found].isEnabled = false
                 } else {
                     orphanedIndexes.append(editIndex)
@@ -220,7 +231,9 @@ public enum TapeEditor {
     ) -> [Candidate] {
         var candidates: [Candidate] = []
 
-        for gap in analysis.gaps where gap.duration >= settings.minGapDuration {
+        // Only a gap the pipeline would cut by itself starts out cut. A long
+        // black gap with sound is a suggestion, like a short one.
+        for gap in analysis.gaps where GapDetector.isAutomaticCut(gap, settings: settings) {
             candidates.append(Candidate(
                 time: gap.midpoint,
                 gap: gap,
@@ -232,10 +245,11 @@ public enum TapeEditor {
         }
 
         for cut in analysis.suggestedCuts {
-            // A suggestion made from a short blank stretch removes that
-            // stretch when accepted, as accepting every suggestion does.
+            // A suggestion made from a blank stretch that is not cut
+            // automatically removes that stretch when accepted, as accepting
+            // every suggestion does.
             var containing: Gap?
-            for gap in analysis.gaps where gap.duration < settings.minGapDuration {
+            for gap in analysis.gaps where !GapDetector.isAutomaticCut(gap, settings: settings) {
                 if gap.contains(cut.time) {
                     containing = gap
                     break

@@ -368,6 +368,8 @@ struct Split: AsyncParsableCommand {
             return
         }
 
+        warnAboutLeftoverPartialFiles(in: directory)
+
         let results = try await pipeline.export(
             analysis: analysis,
             to: directory,
@@ -375,27 +377,36 @@ struct Split: AsyncParsableCommand {
         )
         clearProgressLine()
 
+        // A file that failed its check is not a success: it is kept under a
+        // marked name, and counted with the failures.
         let failures = results.filter { !$0.succeeded }
         print("\nWrote \(results.count - failures.count) of \(results.count) segments.")
         for failure in failures {
-            print("  FAILED \(failure.outputURL.lastPathComponent): \(failure.errorDescription ?? "unknown")")
+            let reason = failure.errorDescription ?? "unknown"
+            if let check = failure.verification, !check.passed {
+                print("  CHECK FAILED, kept as \(failure.outputURL.lastPathComponent): \(reason)")
+            } else {
+                print("  FAILED \(failure.outputURL.lastPathComponent): \(reason)")
+            }
         }
 
-        var unverified: [ExportResult] = []
         for result in results where result.succeeded {
-            if let check = result.verification, !check.passed {
-                unverified.append(result)
-            }
             if result.repeatedSeconds > 0.05 {
                 let text = String(format: "%.1f", result.repeatedSeconds)
                 print("  \(result.outputURL.lastPathComponent) also stores \(text)s of the recording before it (hidden by players that honour edit lists)")
             }
         }
-        for result in unverified {
-            let detail = result.verification?.detail ?? "unknown"
-            print("  CHECK FAILED \(result.outputURL.lastPathComponent): \(detail)")
-        }
-        if !failures.isEmpty || !unverified.isEmpty { throw ExitCode.failure }
+        if !failures.isEmpty { throw ExitCode.failure }
+    }
+
+    /// Names any hidden temporary files an interrupted run left in the
+    /// folder. They are only listed: deleting is the owner's choice.
+    private func warnAboutLeftoverPartialFiles(in directory: URL) {
+        let found = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        let leftovers = found.filter { $0.hasPrefix(".partial-") }.sorted()
+        guard !leftovers.isEmpty else { return }
+        print("\nWarning: \(directory.path) holds leftovers from an interrupted run. They are safe to delete:")
+        for name in leftovers { print("  \(name)") }
     }
 }
 
@@ -471,7 +482,7 @@ func describeEdit(_ edit: TapeEdit) -> String {
     case .rejectCut(let time): return "reject cut at \(formatTimecode(time))"
     case .addCut(let time): return "add cut at \(formatTimecode(time))"
     case .moveCut(let from, let to): return "move cut \(formatTimecode(from)) to \(formatTimecode(to))"
-    case .excludeSegment(let time): return "exclude segment at \(formatTimecode(time))"
+    case .excludeSegment(let time, _, _): return "exclude segment at \(formatTimecode(time))"
     case .includeSegment(let time): return "include segment at \(formatTimecode(time))"
     case .renameSegment(let time, let name): return "rename segment at \(formatTimecode(time)) to \(name)"
     }

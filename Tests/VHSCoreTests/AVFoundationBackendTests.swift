@@ -85,6 +85,30 @@ final class AVFoundationBackendTests: XCTestCase {
         XCTAssertGreaterThan(checked, 12)
     }
 
+    func testCoarseSamplingReachesTheEndOfAClipThatIsNotAWholeNumberOfIntervals() async throws {
+        try await RunnerCapability.requireVideoEncoding()
+
+        // 5.3 s at two samples a second: the grid ends at 5.0 s.
+        let clip = try await makeClip([
+            .init(.picture, seconds: 3.3, tone: true),
+            .init(.black, seconds: 2.0),
+        ])
+        let info = try await backend.probe(clip.url)
+        let settings = SamplingSettings.default
+        let interval = 1.0 / settings.samplesPerSecond
+        let samples = try await backend.sampleFrames(
+            url: clip.url,
+            info: info,
+            settings: settings,
+            progress: { _ in }
+        )
+
+        let last = try XCTUnwrap(samples.last)
+        XCTAssertLessThan(last.time, info.duration)
+        XCTAssertLessThan(info.duration - last.time, interval)
+        XCTAssertTrue(GapDetector.findHoles(in: samples, duration: info.duration).isEmpty)
+    }
+
     // MARK: - Dense sampling
 
     func testDenseSamplesFindBothEdgesOfTheBlackStretchWithinOneFrame() async throws {

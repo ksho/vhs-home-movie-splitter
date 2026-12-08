@@ -75,7 +75,7 @@ public enum TapeSessionError: LocalizedError, Equatable {
 /// analysing the tape again never discards them.
 public struct TapeSession: Codable, Equatable, Sendable {
 
-    public static let currentVersion = 1
+    public static let currentVersion = 2
 
     public var version: Int
     public var fingerprint: TapeFingerprint

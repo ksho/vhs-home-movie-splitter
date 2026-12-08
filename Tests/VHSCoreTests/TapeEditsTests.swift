@@ -14,8 +14,8 @@ final class TapeEditsTests: XCTestCase {
         suggestions: [SuggestedCut]? = nil
     ) -> TapeAnalysis {
         let defaultGaps: [Gap] = [
-            Gap(start: 100, end: 104, kind: .black),
-            Gap(start: 300, end: 304, kind: .black),
+            Gap(start: 100, end: 104, kind: .black, audio: .silent),
+            Gap(start: 300, end: 304, kind: .black, audio: .silent),
             Gap(start: 450, end: 451, kind: .black),
         ]
         let defaultSuggestions: [SuggestedCut] = [
@@ -34,7 +34,7 @@ final class TapeEditsTests: XCTestCase {
             hasAudio: true,
             passthroughFileExtension: "mp4"
         )
-        let automatic = allGaps.filter { $0.duration >= settings.minGapDuration }
+        let automatic = allGaps.filter { GapDetector.isAutomaticCut($0, settings: settings) }
         let segments = GapDetector.partition(gaps: automatic, duration: duration, settings: settings)
         return TapeAnalysis(
             sourceURL: URL(fileURLWithPath: "/tmp/tape.mp4"),
@@ -82,6 +82,43 @@ final class TapeEditsTests: XCTestCase {
         assertLedgerClean(edited)
     }
 
+    private func darkSceneWithSoundAnalysis() -> TapeAnalysis {
+        let gaps: [Gap] = [Gap(start: 300, end: 304, kind: .black, audio: .sound)]
+        let suggestions: [SuggestedCut] = [SuggestedCut(time: 302, reason: .blackGap, detail: "dark")]
+        return makeAnalysis(gaps: gaps, suggestions: suggestions)
+    }
+
+    func testALongBlackGapWithSoundIsNotCutUntilTheSuggestionIsAccepted() {
+        let analysis = darkSceneWithSoundAnalysis()
+        XCTAssertEqual(analysis.segments.count, 1)
+
+        let edited = TapeEditor.apply([], to: analysis, settings: settings)
+
+        XCTAssertEqual(edited.analysis.segments.count, 1)
+        XCTAssertEqual(edited.analysis.segments[0].start, 0, accuracy: 1e-9)
+        XCTAssertEqual(edited.analysis.segments[0].end, 600, accuracy: 1e-9)
+        XCTAssertEqual(edited.analysis.suggestedCuts.count, 1)
+        XCTAssertTrue(edited.orphaned.isEmpty)
+        assertLedgerClean(edited)
+    }
+
+    func testAcceptingTheSuggestionForALongBlackGapWithSoundRemovesTheGap() {
+        let edited = TapeEditor.apply(
+            [.acceptSuggestion(at: 302)],
+            to: darkSceneWithSoundAnalysis(),
+            settings: settings
+        )
+        let segments = edited.analysis.segments
+
+        XCTAssertEqual(segments.count, 2)
+        XCTAssertLessThan(segments[0].end, segments[1].start)
+        XCTAssertEqual(segments[0].end, 300.5, accuracy: 1e-9)
+        XCTAssertEqual(segments[1].start, 303.5, accuracy: 1e-9)
+        XCTAssertTrue(edited.analysis.suggestedCuts.isEmpty)
+        XCTAssertTrue(edited.orphaned.isEmpty)
+        assertLedgerClean(edited)
+    }
+
     func testRejectingAGapCutMergesNeighboursAroundTheWholeGap() {
         let edited = TapeEditor.apply([.rejectCut(at: 102)], to: makeAnalysis(), settings: settings)
         let segments = edited.analysis.segments
@@ -124,9 +161,13 @@ final class TapeEditsTests: XCTestCase {
     }
 
     func testExcludingASegmentMovesItToExcludedByUserInTheLedger() {
-        let edited = TapeEditor.apply([.excludeSegment(at: 200)], to: makeAnalysis(), settings: settings)
+        let analysis = makeAnalysis()
+        let middle = analysis.segments[1]
+        let exclude = TapeEdit.excludeSegment(at: 200, start: middle.start, end: middle.end)
+        let edited = TapeEditor.apply([exclude], to: analysis, settings: settings)
 
         XCTAssertFalse(edited.analysis.segments[1].isEnabled)
+        XCTAssertTrue(edited.orphaned.isEmpty)
         var excluded: [TimeRange] = []
         for entry in edited.analysis.ledger.entries {
             if case .excludedByUser = entry.kind { excluded.append(entry.range) }
@@ -136,11 +177,28 @@ final class TapeEditsTests: XCTestCase {
         assertLedgerClean(edited)
 
         let restored = TapeEditor.apply(
-            [.excludeSegment(at: 200), .includeSegment(at: 200)],
-            to: makeAnalysis(),
+            [exclude, .includeSegment(at: 200)],
+            to: analysis,
             settings: settings
         )
         XCTAssertTrue(restored.analysis.segments[1].isEnabled)
+    }
+
+    func testRejectingTheCutNextToAnExcludedSegmentOrphansTheExclusion() {
+        let analysis = makeAnalysis()
+        let middle = analysis.segments[1]
+        let exclude = TapeEdit.excludeSegment(at: 200, start: middle.start, end: middle.end)
+
+        // The cut at 300-304 goes, so the excluded segment merges into the
+        // one after it. The merged segment must stay in the export.
+        let edited = TapeEditor.apply([exclude, .rejectCut(at: 302)], to: analysis, settings: settings)
+
+        XCTAssertEqual(edited.analysis.segments.count, 2)
+        for segment in edited.analysis.segments {
+            XCTAssertTrue(segment.isEnabled)
+        }
+        XCTAssertEqual(edited.orphaned, [exclude])
+        assertLedgerClean(edited)
     }
 
     func testARenamedSegmentKeepsItsNameWhenAnEarlierCutIsRejected() {
@@ -163,12 +221,12 @@ final class TapeEditsTests: XCTestCase {
     func testARejectionStillAppliesWhenReanalysisMovesTheCutByAFewTenths() {
         let original = makeAnalysis(
             duration: 1000,
-            gaps: [Gap(start: 748, end: 752, kind: .black)],
+            gaps: [Gap(start: 748, end: 752, kind: .black, audio: .silent)],
             suggestions: []
         )
         let reanalysed = makeAnalysis(
             duration: 1000,
-            gaps: [Gap(start: 748.4, end: 752.4, kind: .black)],
+            gaps: [Gap(start: 748.4, end: 752.4, kind: .black, audio: .silent)],
             suggestions: []
         )
         let edits: [TapeEdit] = [.rejectCut(at: 750.0)]
@@ -204,7 +262,7 @@ final class TapeEditsTests: XCTestCase {
             .addCut(at: 102),
             .addCut(at: 0),
             .moveCut(from: 102, to: 700),
-            .excludeSegment(at: 5000),
+            .excludeSegment(at: 5000, start: 4990, end: 5010),
         ]
         let edited = TapeEditor.apply(edits, to: analysis, settings: settings)
         XCTAssertEqual(edited.orphaned, edits)

@@ -106,7 +106,12 @@ public struct AVFoundationBackend: MediaBackend {
         progress: @Sendable @escaping (Double) -> Void
     ) async throws -> [FrameSample] {
         let interval = 1.0 / max(0.1, settings.samplesPerSecond)
-        let totalSamples = max(1, Int(info.duration / interval))
+        // Samples sit at index * interval, from 0 up to the last one that is
+        // still a decodable frame: a time within one frame of the end may fall
+        // past the final frame, so none is requested there.
+        let frameLength = info.nominalFrameRate > 1 ? 1.0 / info.nominalFrameRate : 1.0 / 25.0
+        let lastRequestable = max(0, info.duration - frameLength)
+        let totalSamples = max(1, Int(lastRequestable / interval) + 1)
         let chunkCount = settings.resolvedChunkCount(duration: info.duration)
         let perChunk = max(1, Int((Double(totalSamples) / Double(chunkCount)).rounded(.up)))
 

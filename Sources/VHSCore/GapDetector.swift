@@ -205,22 +205,41 @@ public enum GapDetector {
 
         var gaps: [Gap] = []
         var runStart: Int?
-        var sawNoise = false
-        var flatCount = 0
 
         /// `reachesNext` is false when the run stops because the samples stop
         /// or the picture of the next sample is unknown, not because picture
         /// returned.
-        func closeRun(endingBefore index: Int, reachesNext: Bool) {
+        func closeRun(endingBefore requestedIndex: Int, reachesNext requestedReachesNext: Bool) {
             guard let first = runStart else { return }
             runStart = nil
-            defer {
-                sawNoise = false
-                flatCount = 0
+            var index = requestedIndex
+            var reachesNext = requestedReachesNext
+
+            // The first bright frame after a blank differs completely from the
+            // black before it, so it can read as snow. One noise sample at the
+            // end of a run that was otherwise black or flat colour is picture
+            // arriving, not part of the run.
+            if index - first >= 2, classify(samples[index - 1], settings: settings) == .noise {
+                var earlierAreBlank = true
+                for earlier in first..<(index - 1) {
+                    let earlierClass = classify(samples[earlier], settings: settings)
+                    if earlierClass != .black && earlierClass != .flatColor {
+                        earlierAreBlank = false
+                        break
+                    }
+                }
+                if earlierAreBlank {
+                    index -= 1
+                    reachesNext = true
+                }
             }
+
             // A run's span reaches to the next sample, since the gap persisted
-            // through the interval that sample terminates.
-            let start = first == 0 ? 0.0 : samples[first].time
+            // through the interval that sample terminates. At the head of the
+            // file it reaches back to 0 only when the first sample is close
+            // enough to 0 to vouch for the time before it.
+            let reachesHead = first == 0 && samples[0].time <= spacingLimit
+            let start = reachesHead ? 0.0 : samples[first].time
             var end = samples[index - 1].time
             if reachesNext, index < samples.count {
                 end = samples[index].time
@@ -229,11 +248,23 @@ public enum GapDetector {
             }
             guard end - start >= threshold else { return }
 
-            // Snow anywhere in the run makes it snow. Blue needs most of the
-            // run: one blue frame in a dark stretch is not a blue screen.
+            // Snow needs at least two noise samples in the run (or a run that
+            // is that one sample): a lone noise-looking frame is not snow. Blue
+            // needs most of the run: one blue frame in a dark stretch is not a
+            // blue screen.
             let runLength = index - first
+            var noiseCount = 0
+            var flatCount = 0
+            for member in first..<index {
+                let memberClass = classify(samples[member], settings: settings)
+                if memberClass == .noise {
+                    noiseCount += 1
+                } else if memberClass == .flatColor {
+                    flatCount += 1
+                }
+            }
             let kind: FrameClass
-            if sawNoise {
+            if noiseCount >= 2 || (runLength == 1 && noiseCount == 1) {
                 kind = .noise
             } else if flatCount * 2 > runLength {
                 kind = .flatColor
@@ -253,8 +284,6 @@ public enum GapDetector {
                 closeRun(endingBefore: index, reachesNext: true)
             } else {
                 if runStart == nil { runStart = index }
-                if cls == .noise { sawNoise = true }
-                if cls == .flatColor { flatCount += 1 }
             }
         }
         closeRun(endingBefore: samples.count, reachesNext: false)

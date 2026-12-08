@@ -47,6 +47,13 @@ struct FakeMediaBackend: MediaBackend {
     /// would, until its task is cancelled. The partial file is left where it
     /// is: removing it is the pipeline's job.
     var holdsExportOpen = false
+    /// When set, the export of the segment that starts at this time throws,
+    /// after writing some bytes as a copy that broke part-way would.
+    var failingSegmentStart: Double?
+    /// How far ahead of its stated time a coarse sample really looks, as a
+    /// frame found near a requested time may lie away from it. Dense samples
+    /// are unaffected.
+    var coarseLookOffset: Double = 0
 
     init(
         duration: Double,
@@ -137,8 +144,9 @@ struct FakeMediaBackend: MediaBackend {
         var index = 0
         while Double(index) * interval < duration - 1e-9 {
             let time = Double(index) * interval
+            let looked = time + coarseLookOffset
             samples.append(
-                FakeMediaBackend.sample(at: time, kind: kind(at: time), audioLevel: audioLevel(at: time))
+                FakeMediaBackend.sample(at: time, kind: kind(at: looked), audioLevel: audioLevel(at: looked))
             )
             index += 1
         }
@@ -178,6 +186,9 @@ struct FakeMediaBackend: MediaBackend {
 
     func exportSegment(url: URL, start: Double, end: Double, to output: URL) async throws {
         FileManager.default.createFile(atPath: output.path, contents: Data("segment".utf8))
+        if let failing = failingSegmentStart, abs(failing - start) < 1e-9 {
+            throw VHSError.exportFailed("scripted failure")
+        }
         if holdsExportOpen {
             try await Task.sleep(nanoseconds: 60_000_000_000)
         }

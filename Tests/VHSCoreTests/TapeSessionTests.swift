@@ -26,8 +26,8 @@ final class TapeSessionTests: XCTestCase {
     private func analysis() -> TapeAnalysis {
         let settings = DetectionSettings.default
         let gaps: [Gap] = [
-            Gap(start: 100, end: 104, kind: .black),
-            Gap(start: 300, end: 304, kind: .black),
+            Gap(start: 100, end: 104, kind: .black, audio: .silent),
+            Gap(start: 300, end: 304, kind: .black, audio: .silent),
         ]
         let info = MediaInfo(
             duration: 600,
@@ -119,6 +119,21 @@ final class TapeSessionTests: XCTestCase {
         XCTAssertEqual(after, text)
     }
 
+    func testAnOlderVersionIsRefusedAndLeftUntouched() throws {
+        let url = directory.appendingPathComponent("older.json")
+        let text = "{\"version\": 1, \"edits\": []}"
+        try text.write(to: url, atomically: true, encoding: .utf8)
+
+        XCTAssertThrowsError(try TapeSession.loadOrCreate(at: url, fingerprint: fingerprint)) { error in
+            XCTAssertEqual(
+                error as? TapeSessionError,
+                TapeSessionError.unsupportedVersion(found: 1, supported: TapeSession.currentVersion)
+            )
+        }
+        let after = try String(contentsOf: url, encoding: .utf8)
+        XCTAssertEqual(after, text)
+    }
+
     func testSessionForAnotherTapeIsRefused() throws {
         var session = TapeSession(fingerprint: fingerprint)
         session.append(.addCut(at: 5))
@@ -139,12 +154,12 @@ final class TapeSessionTests: XCTestCase {
         session.append(.addCut(at: 50))
         let afterTwo = shape(session.applied(to: tape, settings: settings))
 
-        session.append(.excludeSegment(at: 200))
+        session.append(.excludeSegment(at: 200, start: 50, end: 300.5))
         let afterThree = shape(session.applied(to: tape, settings: settings))
         XCTAssertNotEqual(afterTwo, afterThree)
 
         let removed = session.undo()
-        XCTAssertEqual(removed, TapeEdit.excludeSegment(at: 200))
+        XCTAssertEqual(removed, TapeEdit.excludeSegment(at: 200, start: 50, end: 300.5))
         XCTAssertEqual(session.edits.count, 2)
         XCTAssertEqual(shape(session.applied(to: tape, settings: settings)), afterTwo)
     }

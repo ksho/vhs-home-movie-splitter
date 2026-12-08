@@ -191,8 +191,13 @@ picture is untouched. What it guarantees:
 - **Written to a temporary name, verified, then moved into place.** Each file
   is first written as a hidden `.partial-...` file, reopened, and checked: it
   has video, has audio if the source did, and its length is close to what was
-  asked. Only then is it renamed. A failed or cancelled file leaves no
-  half-written file under a real name.
+  asked. Only a file that passes is renamed to its real name. A file that
+  fails the check is never deleted: it is kept beside the others as
+  `UNVERIFIED - <name>` (`UNVERIFIED (2) - <name>` if that is taken), counted
+  as not written, and marked failed in the manifest. A copy that fails or is
+  cancelled leaves no half-written file under a real name. If a run is
+  interrupted, hidden `.partial-...` files may remain; `split` lists them
+  before exporting and leaves them for you to delete.
 - **Refuses early** if the source cannot be copied without re-encoding, or the
   destination has less free space than the source takes.
 - **Failures are reported.** A file that fails or fails its check is printed
@@ -219,7 +224,10 @@ of the tape, so nothing goes unmentioned. Columns:
 `confidence`, `start_reason`, `end_reason`, `status`, `verification`,
 `short`, `repeat_seconds`, `ledger_category`
 
-`ledger_category` is `exported` for a file, `repeat` for footage a file stores
+`ledger_category` is `exported` for a file, `export_failed` for a recording
+whose file could not be written or failed its check (its `output` is the
+`UNVERIFIED - ...` name when a file was kept, and `status` and `verification`
+say what failed), `repeat` for footage a file stores
 again, `discarded blank` for dead tape between recordings, and `excluded by
 user` for a recording you switched off. Rows for the last three have only the
 tape position and what became of it. The clock time of day goes in `time`,

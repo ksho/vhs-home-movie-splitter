@@ -274,6 +274,23 @@ final class PipelineTests: XCTestCase {
         XCTAssertEqual(gap.end, 64.5, accuracy: 1e-6)
     }
 
+    func testPictureBackBeforeTheLastBlankSampleIsNotBookedAsBlank() async throws {
+        // The coarse frames really come from half a second earlier than their
+        // stated times, so the coarse grid still calls 64.5 blank although
+        // picture came back at 64.1. The end-edge window opens at 64.25, and
+        // its first frame is already picture.
+        var backend = FakeMediaBackend(
+            duration: 120,
+            stretches: [FakeMediaBackend.Stretch(60.3, 64.1, .black)]
+        )
+        backend.coarseLookOffset = -0.5
+        let analysis = try await analyse(backend)
+
+        let gap = try XCTUnwrap(analysis.gaps.first)
+        XCTAssertLessThanOrEqual(gap.end, 64.25 + 1e-6)
+        XCTAssertGreaterThan(gap.end, gap.start)
+    }
+
     // MARK: - Ledger
 
     func testLedgerHoleIsReported() async throws {
