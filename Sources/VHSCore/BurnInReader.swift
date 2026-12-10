@@ -27,23 +27,51 @@ public struct BurnInReader: @unchecked Sendable {
         self.numericOrder = numericOrder
     }
 
+    /// How many frames are recognised at once. Vision runs its own work in
+    /// parallel and caps it internally, so more than a few gains nothing.
+    static let maximumConcurrentReads = 4
+
+    /// Where recognition runs. Vision blocks the thread that calls it while
+    /// it waits on its own internal queues. On Swift's shared thread pool,
+    /// which has one thread per core, enough blocked readers leave nothing
+    /// for that internal work to run on, and the whole run hangs with no CPU
+    /// in use. A dispatch queue can add threads, so it never runs dry.
+    private static let recognitionQueue = DispatchQueue(
+        label: "VHSCore.BurnInReader.recognition",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+
     /// Reads every frame, discarding the ones with no legible stamp.
     public func read(frames: [OCRFrame]) async -> [StampObservation] {
         await withTaskGroup(of: StampObservation?.self) { group in
-            for frame in frames {
-                group.addTask {
-                    await self.read(frame: frame)
-                }
+            var waiting = frames[...]
+            for _ in 0..<Self.maximumConcurrentReads {
+                guard let frame = waiting.popFirst() else { break }
+                group.addTask { await self.read(frame: frame) }
             }
             var observations: [StampObservation] = []
             for await result in group {
                 if let result { observations.append(result) }
+                if let frame = waiting.popFirst() {
+                    group.addTask { await self.read(frame: frame) }
+                }
             }
             return observations.sorted { $0.time < $1.time }
         }
     }
 
     public func read(frame: OCRFrame) async -> StampObservation? {
+        await withCheckedContinuation { continuation in
+            Self.recognitionQueue.async {
+                continuation.resume(returning: self.readBlocking(frame: frame))
+            }
+        }
+    }
+
+    /// Blocks the calling thread for as long as Vision takes. Never call it
+    /// from Swift's shared thread pool.
+    private func readBlocking(frame: OCRFrame) -> StampObservation? {
         let prepared = preprocess(frame.image) ?? frame.image
         let lines = recogniseText(in: prepared)
         guard !lines.isEmpty else { return nil }
