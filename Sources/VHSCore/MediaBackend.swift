@@ -94,11 +94,36 @@ public protocol MediaBackend: Sendable {
         bottomStripFraction: Double
     ) async throws -> [OCRFrame]
 
+    /// Presentation times, in seconds and ascending, of the video's
+    /// keyframes, read from the stored stream without decoding it.
+    func keyframeTimes(url: URL) async throws -> [Double]
+
+    /// Throws `VHSError.unsupportedForPassthrough` when the source cannot be
+    /// copied into a file with this extension without re-encoding. Called once,
+    /// before any segment is written.
+    func prepareExport(url: URL, info: MediaInfo, fileExtension: String) async throws
+
     /// Copies a time range into its own file without re-encoding.
+    ///
+    /// Cancelling the calling task stops the copy and leaves no file at
+    /// `output`.
     func exportSegment(
         url: URL,
         start: Double,
         end: Double,
         to output: URL
     ) async throws
+
+    /// Reopens an exported file and checks it: video present and readable,
+    /// audio present when the source has it, and a start and length that fit
+    /// the cut. `storedStart` is where the file's stored footage begins, at or
+    /// before `start`; the stretch between them is hidden by the file, not
+    /// removed from it.
+    func verifyExport(
+        of output: URL,
+        source: MediaInfo,
+        start: Double,
+        end: Double,
+        storedStart: Double
+    ) async -> ExportCheck
 }

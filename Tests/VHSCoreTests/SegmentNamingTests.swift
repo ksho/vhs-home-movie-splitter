@@ -5,11 +5,14 @@ final class SegmentNamingTests: XCTestCase {
 
     private let namer = SegmentNamer()
 
+    /// A real label from the collection: a whole cassette, not a date.
+    private let tapeName = "08. Home Movies 7-6-90 - 12-12-92"
+
     private func segment(
         date: DatedStamp? = nil,
-        event: String? = nil,
         start: Double = 0,
-        end: Double = 60
+        end: Double = 60,
+        isEnabled: Bool = true
     ) -> Segment {
         Segment(
             start: start,
@@ -17,7 +20,7 @@ final class SegmentNamingTests: XCTestCase {
             startReason: .startOfTape,
             endReason: .endOfTape,
             date: date,
-            eventName: event
+            isEnabled: isEnabled
         )
     }
 
@@ -34,134 +37,238 @@ final class SegmentNamingTests: XCTestCase {
 
     // MARK: - Shape
 
-    func testDateEventIndex() {
+    func testConfirmedReadingNamesTheSegmentByDate() {
         let names = namer.filenames(
-            for: [segment(date: dated(1992, 4, 5), event: "Marching Band")],
-            fileExtension: "mp4"
+            for: [segment(date: dated(1992, 4, 5))],
+            fileExtension: "mp4",
+            sourceName: tapeName
         )
-        XCTAssertEqual(names, ["1992-04-05_Marching-Band_01.mp4"])
+        XCTAssertEqual(names, ["1992-04-05 - 01.mp4"])
+    }
+
+    func testSegmentWithoutAReadingIsNamedFromTheSourceAndItsPosition() {
+        let names = namer.filenames(
+            for: [segment(date: dated(1992, 4, 5)), segment(), segment()],
+            fileExtension: "mp4",
+            sourceName: tapeName
+        )
+        XCTAssertEqual(names, [
+            "1992-04-05 - 01.mp4",
+            "08. Home Movies 7-6-90 - 12-12-92 - 02.mp4",
+            "08. Home Movies 7-6-90 - 12-12-92 - 03.mp4",
+        ])
+    }
+
+    func testManuallyEnteredDateNamesTheSegment() {
+        let names = namer.filenames(
+            for: [segment(date: dated(1992, 4, 5, source: .manual))],
+            fileExtension: "mp4",
+            sourceName: tapeName
+        )
+        XCTAssertEqual(names, ["1992-04-05 - 01.mp4"])
     }
 
     func testDateLeadsSoFoldersSortChronologically() {
         let names = namer.filenames(
             for: [
-                segment(date: dated(1993, 7, 4), event: "Fireworks"),
-                segment(date: dated(1991, 12, 26), event: "Christmas"),
+                segment(date: dated(1993, 7, 4)),
+                segment(date: dated(1991, 12, 26)),
             ],
-            fileExtension: "mp4"
+            fileExtension: "mp4",
+            sourceName: tapeName
         )
-        // Sorted alphabetically, the earlier recording comes first — which is
-        // the whole reason the date leads.
+        XCTAssertEqual(names, ["1993-07-04 - 01.mp4", "1991-12-26 - 02.mp4"])
         XCTAssertTrue(names.sorted()[0].hasPrefix("1991-12-26"))
-        XCTAssertTrue(names.sorted()[1].hasPrefix("1993-07-04"))
-    }
-
-    func testNoEventNameLeavesDateAndIndex() {
-        let names = namer.filenames(for: [segment(date: dated(1992, 4, 5))], fileExtension: "mp4")
-        XCTAssertEqual(names, ["1992-04-05_01.mp4"])
     }
 
     func testIndexWidthGrowsWithSegmentCount() {
         let many = (0..<12).map { _ in segment(date: dated(1992, 4, 5)) }
-        let names = namer.filenames(for: many, fileExtension: "mp4")
-        XCTAssertEqual(names.first, "1992-04-05_01.mp4")
-        XCTAssertEqual(names.last, "1992-04-05_12.mp4")
+        let names = namer.filenames(for: many, fileExtension: "mp4", sourceName: tapeName)
+        XCTAssertEqual(names.first, "1992-04-05 - 01.mp4")
+        XCTAssertEqual(names.last, "1992-04-05 - 12.mp4")
     }
 
     func testExtensionFollowsWhatTheContainerCanHold() {
-        let names = namer.filenames(for: [segment(date: dated(1992, 4, 5))], fileExtension: "mov")
-        XCTAssertEqual(names, ["1992-04-05_01.mov"])
-    }
-
-    // MARK: - Undated segments
-
-    func testFileDateFallbackIsMarked() {
-        // The file's own timestamp is the date of the transfer, not of the
-        // recording. Passing it off unmarked would be a lie.
-        var components = DateComponents()
-        components.year = 2026
-        components.month = 8
-        components.day = 4
-        let fallback = Calendar.current.date(from: components)
-
         let names = namer.filenames(
-            for: [segment()],
-            fileExtension: "mp4",
-            fallbackDate: fallback
+            for: [segment(date: dated(1992, 4, 5))],
+            fileExtension: "mov",
+            sourceName: tapeName
         )
-        XCTAssertEqual(names, ["2026-08-04_01_undated.mp4"])
+        XCTAssertEqual(names, ["1992-04-05 - 01.mov"])
     }
 
-    func testNoDateAndNoFallbackStillProducesAUsableName() {
-        let names = namer.filenames(for: [segment()], fileExtension: "mp4")
-        XCTAssertEqual(names, ["undated_01.mp4"])
-    }
-
-    func testFilenameDatesAreNotMarkedAsGuesses() {
-        let names = namer.filenames(
-            for: [segment(date: dated(1992, 4, 5, source: .filename))],
-            fileExtension: "mp4"
-        )
-        XCTAssertEqual(names, ["1992-04-05_01.mp4"])
-    }
-
-    func testDateInferredFromATapeSpanIsMarkedEstimated() {
-        // `7-6-90 - 12-12-90` covers a whole cassette. The opening date sorts
-        // the segment; the marker stops it passing for a reading.
-        let names = namer.filenames(
-            for: [segment(date: dated(1990, 7, 6, source: .filenameRange), event: "Christmas")],
-            fileExtension: "mp4"
-        )
-        XCTAssertEqual(names, ["1990-07-06_Christmas_01_est.mp4"])
-    }
-
-    func testMarkersDistinguishTheTwoKindsOfGuess() {
-        XCTAssertNil(DateSource.burnIn.marker)
-        XCTAssertNil(DateSource.filename.marker)
-        XCTAssertEqual(DateSource.filenameRange.marker, "est")
-        XCTAssertEqual(DateSource.fileCreation.marker, "undated")
+    func testBlankSourceNameFallsBackToUntitled() {
+        let names = namer.filenames(for: [segment()], fileExtension: "mp4", sourceName: "   ")
+        XCTAssertEqual(names, ["Untitled - 01.mp4"])
     }
 
     // MARK: - Collisions
 
-    func testNamesAreAlwaysUnique() {
-        let segments = (0..<5).map { _ in segment(date: dated(1992, 4, 5), event: "Party") }
-        let names = namer.filenames(for: segments, fileExtension: "mp4")
+    func testNamesAreUniqueAmongThemselves() {
+        let segments = (0..<2).map { _ in segment(date: dated(1992, 4, 5)) }
+        let names = namer.filenames(for: segments, fileExtension: "mp4", sourceName: tapeName)
         XCTAssertEqual(Set(names).count, names.count)
     }
 
-    // MARK: - Slugs
-
-    func testSpacesBecomeHyphens() {
-        XCTAssertEqual(SegmentNamer.slug("Marching Band"), "Marching-Band")
+    func testTakenNameIsAvoidedWhateverItsCase() {
+        let names = namer.filenames(
+            for: [segment(date: dated(1992, 4, 5))],
+            fileExtension: "mp4",
+            sourceName: tapeName,
+            avoiding: ["1992-04-05 - 01.MP4"]
+        )
+        XCTAssertEqual(names, ["1992-04-05 - 01 (2).mp4"])
     }
 
-    func testPathSeparatorsAndPunctuationAreRemoved() {
+    // MARK: - Source names
+
+    func testPathSeparatorsAndColonsAreReplaced() {
         // A slash in a filename is not a character, it is a directory.
-        XCTAssertEqual(SegmentNamer.slug("Mom's 50th / Party"), "Mom's-50th-Party")
-        XCTAssertEqual(SegmentNamer.slug("Trip: Hawaii"), "Trip-Hawaii")
+        XCTAssertEqual(SegmentNamer.sanitised("Mom's 50th / Party"), "Mom's 50th - Party")
+        XCTAssertEqual(SegmentNamer.sanitised("Trip: Hawaii"), "Trip- Hawaii")
     }
 
-    func testAmpersandAndPlusSurvive() {
-        // `Karl+Stephanie Bungee Jump` is a real label; the join is the name.
-        XCTAssertEqual(SegmentNamer.slug("Karl+Stephanie Bungee Jump"), "Karl+Stephanie-Bungee-Jump")
+    func testLeadingDotsAreDropped() {
+        XCTAssertEqual(SegmentNamer.sanitised("..hidden"), "hidden")
     }
 
-    func testRunsOfSeparatorsCollapse() {
-        XCTAssertEqual(SegmentNamer.slug("Easter    1992"), "Easter-1992")
+    func testEmptySourceNamesYieldNothing() {
+        XCTAssertNil(SegmentNamer.sanitised(""))
+        XCTAssertNil(SegmentNamer.sanitised("   "))
+        XCTAssertNil(SegmentNamer.sanitised("..."))
     }
 
-    func testLongNamesAreTruncatedOnAWordBoundary() {
-        let long = "The Very Long Description Of An Event That Goes On And On Forever And Ever"
-        let slug = SegmentNamer.slug(long, limit: 30)
-        XCTAssertNotNil(slug)
-        XCTAssertLessThanOrEqual(slug!.count, 30)
-        XCTAssertFalse(slug!.hasSuffix("-"))
+    // MARK: - One naming path for dry run and export
+
+    func testDryRunNamesAreTheNamesExportWrites() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vhs-naming-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        // A file the export must not overwrite, differing only in case.
+        let existing = directory.appendingPathComponent("1992-04-05 - 01.MP4")
+        try Data("original".utf8).write(to: existing)
+
+        let source = URL(fileURLWithPath: "/tapes/\(tapeName).mp4")
+        let info = try await FakeMediaBackend(duration: 180).probe(source)
+        let analysis = TapeAnalysis(
+            sourceURL: source,
+            info: info,
+            samples: [],
+            segments: [
+                segment(date: dated(1992, 4, 5), start: 0, end: 60),
+                segment(start: 60, end: 120),
+                segment(date: dated(1992, 4, 5), start: 120, end: 180, isEnabled: false),
+            ]
+        )
+
+        let dryRun = namer.outputFilenames(for: analysis, in: directory)
+        XCTAssertEqual(dryRun, [
+            "1992-04-05 - 01 (2).mp4",
+            "\(tapeName) - 02.mp4",
+        ])
+
+        let results = try await SplitterPipeline(backend: FakeMediaBackend(duration: 180)).export(
+            analysis: analysis,
+            to: directory
+        )
+        XCTAssertEqual(results.count, 2)
+        XCTAssertTrue(results.allSatisfy(\.succeeded))
+        XCTAssertEqual(
+            Set(results.map { $0.outputURL.lastPathComponent }),
+            Set(dryRun)
+        )
+        XCTAssertEqual(try Data(contentsOf: existing), Data("original".utf8))
     }
 
-    func testEmptyAndPunctuationOnlySlugsYieldNothing() {
-        XCTAssertNil(SegmentNamer.slug(""))
-        XCTAssertNil(SegmentNamer.slug("///"))
-        XCTAssertNil(SegmentNamer.slug("   "))
+    // MARK: - Names typed in during review
+
+    private func named(_ name: String?, date: DatedStamp? = nil) -> Segment {
+        var result = segment(date: date)
+        result.name = name
+        return result
+    }
+
+    func testTypedNameReplacesTheDateAndKeepsThePosition() {
+        let names = namer.filenames(
+            for: [
+                segment(date: dated(1992, 4, 5)),
+                named("Grandma's birthday", date: dated(1992, 4, 6)),
+                named("Beach"),
+            ],
+            fileExtension: "mp4",
+            sourceName: tapeName
+        )
+        XCTAssertEqual(names, [
+            "1992-04-05 - 01.mp4",
+            "Grandma's birthday - 02.mp4",
+            "Beach - 03.mp4",
+        ])
+    }
+
+    func testTypedNameIsMadeSafeForAFilename() {
+        let names = namer.filenames(
+            for: [named("Trip: Hawaii / day 1"), named("  ..secret\u{7}\n  ")],
+            fileExtension: "mp4",
+            sourceName: tapeName
+        )
+        XCTAssertEqual(names, ["Trip- Hawaii - day 1 - 01.mp4", "secret - 02.mp4"])
+    }
+
+    func testVeryLongTypedNameIsShortened() {
+        let long = String(repeating: "a", count: 300)
+        let names = namer.filenames(for: [named(long)], fileExtension: "mp4", sourceName: tapeName)
+        XCTAssertEqual(names, [String(repeating: "a", count: SegmentNamer.longestName) + " - 01.mp4"])
+    }
+
+    func testTypedNameWithNothingUsableFallsBackToTheDateOrTheSource() {
+        let names = namer.filenames(
+            for: [named("...", date: dated(1992, 4, 5)), named("///"), named(nil)],
+            fileExtension: "mp4",
+            sourceName: tapeName
+        )
+        // A slash becomes a dash, which is something, so only the dots go.
+        XCTAssertEqual(names, [
+            "1992-04-05 - 01.mp4",
+            "--- - 02.mp4",
+            "\(tapeName) - 03.mp4",
+        ])
+    }
+
+    func testTwoSegmentsWithTheSameNameStayDistinct() {
+        let names = namer.filenames(
+            for: [named("Party"), named("Party")],
+            fileExtension: "mp4",
+            sourceName: tapeName
+        )
+        XCTAssertEqual(Set(names).count, 2)
+    }
+
+    func testDryRunAndExportBothUseTheTypedName() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vhs-naming-typed-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = URL(fileURLWithPath: "/tapes/\(tapeName).mp4")
+        let info = try await FakeMediaBackend(duration: 120).probe(source)
+        let analysis = TapeAnalysis(
+            sourceURL: source,
+            info: info,
+            samples: [],
+            segments: [
+                named("First day", date: dated(1992, 4, 5)),
+                named(nil),
+            ]
+        )
+
+        let dryRun = namer.outputFilenames(for: analysis, in: directory)
+        XCTAssertEqual(dryRun.first, "First day - 01.mp4")
+
+        let results = try await SplitterPipeline(backend: FakeMediaBackend(duration: 120)).export(
+            analysis: analysis,
+            to: directory
+        )
+        XCTAssertEqual(results.map { $0.outputURL.lastPathComponent }.sorted(), dryRun.sorted())
     }
 }

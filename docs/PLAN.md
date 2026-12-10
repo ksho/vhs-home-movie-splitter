@@ -1,9 +1,11 @@
-# Plan — work in progress
+# Plan
 
-> **Status: unfinished, and the package does not build at HEAD.** Nothing in
-> this repository has ever been compiled or run: it was written in a Linux
-> container with no Swift toolchain. Treat every file as a draft. This
-> document is the handoff for whoever (or whichever session) picks it up next.
+> **Status: the splitting core is built and passes its automated tests; it has
+> not been tried on a real tape.** Everything verified so far is verified by
+> tests on small clips generated for the purpose, on a hosted Mac in CI. The
+> app does not exist yet. This document is the handoff for whoever picks the
+> work up next. For how to use the command-line tool, see the
+> [README](../README.md).
 
 ## What we are building
 
@@ -33,86 +35,93 @@ stamps look like `PM12:17` / `APR. 5 1992` in the bottom-left of the frame.
 ## State of the code
 
 | Area | File(s) | State |
-|---|---|---|
-| Gap detection, partitioning, edge refinement logic | `GapDetector.swift` | Rewritten in the last commit; **tests not updated to match** |
-| Segment naming | `SegmentNaming.swift` | Rewritten to the new naming rule; **tests not updated** |
-| Models | `Models.swift` | `SuggestedCut`, `setAside` added |
-| Video reading, dense frame pass, export | `AVFoundationBackend.swift`, `MediaBackend.swift` | Written, never run |
-| Orchestration | `Pipeline.swift` | **Stale** — still uses the old settings, naming and date-resolution shapes |
-| Command-line tool | `Sources/vhssplit/VHSSplit.swift` | **Stale** — same |
-| Date parsing from OCR text | `BurnInDateParser.swift` | Written, unit tests exist, never run |
-| Filename parsing | `FilenameParser.swift` | Written, unit tests exist, never run |
-| Date voting, clock jumps | `DateResolution.swift` | **Stale** — still falls back to filename and file dates |
-| OCR | `BurnInReader.swift` | Written, never run on a real frame |
-| Tests | `Tests/VHSCoreTests/` | Naming, gap and date-resolution tests are out of date |
+| --- | --- | --- |
+| Finding blank stretches (black, snow, blue screen), silence check, automatic and suggested cuts, splitting | `GapDetector.swift` | Built, tested on generated clips |
+| Accounting for every second of the tape | `CoverageLedger.swift` | Built, tested; `analyze` and `split` fail when it has a hole |
+| Date voting, clock jumps | `DateResolution.swift` | Built. Dates only from burned-in readings; clock jumps are suggestions only |
+| Segment naming | `SegmentNaming.swift` | Built. Date name when read, else source name plus position, or a name you typed; never overwrites |
+| Review edits and the session file | `TapeEdits.swift`, `TapeSession.swift` | Built, tested. The command line can only accept suggestions; other edits are for the app |
+| Video reading, dense frames, audio level, export, export check | `AVFoundationBackend.swift`, `MediaBackend.swift` | Built, tested on generated clips |
+| Orchestration, export, manifest | `Pipeline.swift` | Built. Temporary name, check, move into place; manifest with one row per stretch |
+| Analysis cache | `AnalysisCache.swift` | Built, tested |
+| Command-line tool | `Sources/vhssplit/` | `probe`, `plot`, `analyze`, `split`, `clear-cache`, `cut-probe`, `eval` |
+| Export measurement | `CutExperiment.swift`, `docs/export-accuracy.md` | Measured on generated clips; export keeps `AVAssetExportSession` passthrough |
+| Scoring against a hand-marked tape | `Evaluation.swift`, `docs/truth-file-format.md` | Built, tested; has never been run on a real tape |
+| Date parsing from OCR text, filename parsing | `BurnInDateParser.swift`, `FilenameParser.swift` | Built, unit tests |
+| OCR | `BurnInReader.swift` | Built; never run on a real frame |
+| Build and tests | `.github/workflows/ci.yml` | Builds and tests on a hosted Mac (`macos-15`) on every push |
 
-### To make HEAD consistent again
+## Gaps from the earlier plan that are now closed
 
-- `Pipeline.swift`: find gaps at `suggestGapDuration`; refine each gap edge
-  with `backend.denseSamples` + `GapRefiner`; gaps ≥ `minGapDuration` become
-  cuts, shorter ones become `SuggestedCut`s; clock jumps become
-  `SuggestedCut`s, never automatic cuts; call `GapDetector.partition`; store
-  `suggestedCuts` and `setAside` on `TapeAnalysis`.
-- `DateResolution.resolve`: return a date only from a confirmed burned-in
-  reading (after filtering by the filename's span). Remove the filename and
-  file-date fallbacks.
-- Export: name with `SegmentNamer.filenames(for:fileExtension:sourceName:avoiding:)`,
-  passing the names already present in the output folder. Never overwrite.
-- After each export, reopen the file and check it has video, has audio if the
-  source did, and its duration is close to what was requested. Report
-  mismatches; add a column to the manifest.
-- `VHSSplit.swift`: build `DetectionSettings` by mutating `.default`
-  (`segmentPadding` is now `boundaryMargin`, plus `suggestGapDuration`); print
-  suggested cuts and set-aside stretches; add a flag to apply suggestions.
-- Tests: update `GapDetectorTests` (segments now reach *into* the gap, up to
-  the midpoint, instead of stopping short of it), rewrite
-  `SegmentNamingTests`, update the `resolve` tests in `DateResolutionTests`,
-  add tests for `partition`, `GapRefiner` and `SuggestedCut` handling.
+- The package builds and the tests run on every push.
+- Blue screen is detected, from chroma as well as brightness.
+- Audio is used: black is cut automatically only when the sound is silent.
+- Test footage is generated in the test suite, so reading and export are
+  tested without real tapes.
+- Export accuracy was measured on generated clips and a method chosen.
+- The editing model exists: accept, reject, add, move, exclude, rename, undo,
+  saved in a session file that survives re-analysis.
+- Export failure handling exists: unreadable files, a destination without
+  room, cancelling mid-export, never overwriting, and a check of every
+  written file.
+- "Rock solid" has a measurable test: `vhssplit eval` scores a run against a
+  hand-marked tape (no missed boundary, no false automatic cut, no lost
+  frame, at most half a second of blank at each end of an exported file).
 
-## Known gaps in the plan
+## Still open
 
-1. **Nothing compiles yet.** Add a GitHub Actions workflow on a macOS runner
-   that runs `swift build` and `swift test` on every push. Do this first; it
-   removes the need for anyone to paste compiler errors by hand.
-2. **"Rock solid" has no numbers.** Proposed acceptance test, on tapes whose
-   true split points the owner has marked by hand: zero missed gaps, zero
-   false automatic cuts, zero frames of picture lost, at most half a second of
-   blank at each end of an exported file.
-3. **Blue screen is not detected.** Many VCRs output solid blue with no
-   signal. The detector knows only black and snow; a blue gap reads as
-   picture. Needs a flat-colour class (low deviation, any brightness, high
-   blue chroma) — which means sampling chroma, not just luma.
-4. **Export accuracy is unverified.** Does `AVAssetExportSession` passthrough
-   cut exactly, or snap to keyframes? Does audio stay in sync at the cut? A
-   short experiment on a real file has to answer this before more is built on
-   it. Cutting inside the gap makes snapping harmless for gap cuts, but not
-   for back-to-back recordings with no gap.
-5. **No test footage.** Generate small clips with known gaps (black, snow,
-   blue) in the test suite with `AVAssetWriter`, so reading and export are
-   tested automatically.
-6. **Audio is unused.** Silence is a cheap second opinion on a gap and should
-   reduce false cuts in dark scenes.
-7. **The editing model is not designed.** Accept/reject a cut, merge, split,
-   nudge, undo, and remembering review decisions across launches need a data
-   model before the interface is built.
-8. **Failure states are unspecified.** Unreadable file, full disk, cancelling
-   mid-export, a source on a disconnected drive, a queue of thirty tapes.
-9. **App project setup is undecided.** Xcode project and app target, sandbox
-   entitlements for dropped files and the output folder (security-scoped
-   bookmarks), minimum macOS version (package says 14), signing.
-10. **OCR is untested on real frames.** Lowest priority, since labeling is
-    optional, but the preprocessing and the two-frame confirmation rule are
-    guesses until tried.
+1. **Tune the detection defaults on the owner's real tapes.** This needs a few
+   tapes whose true split points the owner has marked by hand (a truth file
+   per tape), and at least one real frame of a blue-screen gap. Until then:
+   - The blue-screen threshold (`--blue-chroma`) and the silence threshold
+     (`--silence-level`) are untuned guesses. A real blue-screen gap may not
+     be recognised, and a real silent gap may not read as silent. A black
+     gap whose sound is not judged silent is only a suggestion, never an
+     automatic cut.
+   - The black and snow thresholds, the gap lengths and the margins are
+     starting points, not measurements.
+   - The acceptance test above has not been passed on a real tape.
+2. **Run `cut-probe` on one real capture on a Mac** and play the kept files.
+   The export-accuracy measurements are on generated clips only; the real
+   captures' keyframe spacing, and whether they behave like the generated
+   ones, is not known.
+3. **The SwiftUI app.** Not started. It is a separate follow-up plan; see
+   "What the app starts from" below. Still undecided for it: the Xcode
+   project and app target, sandbox entitlements for dropped files and the
+   output folder (security-scoped bookmarks), minimum macOS version (the
+   package says 14), signing.
+4. **OCR on real frames.** Lowest priority, since labelling is optional. The
+   preprocessing and the two-frame confirmation rule are untried on real
+   frames.
+5. **Failure states in the app.** The core handles unreadable files, a full
+   destination, cancelling and an existing output; a queue of many tapes, a
+   source on a disconnected drive, and how these are shown are for the app.
+
+## What the app starts from
+
+The app is built on the library, not beside it. What it can use as it stands:
+
+- `SplitterPipeline.analyse` returns every segment, the suggested cuts, the
+  gaps, the stretches that could not be analysed and the date readings.
+- `TapeSession` and `TapeEditor` hold every review decision (accept a
+  suggestion, reject a cut, add, move, exclude, include, rename) with undo,
+  keyed to times on the tape and to a fingerprint of the file.
+- `CoverageLedger` says where every second went, and fails loudly when it
+  does not add up.
+- `SplitterPipeline.export` writes verified files and a manifest, never
+  overwrites, and can be cancelled.
+- The command-line tool shows what each of these looks like in use.
 
 ## Build order
 
-1. Continuous build on macOS; get the package compiling and tests green.
-2. Finish the reliability work (the "consistent again" list above), add blue
-   screen and audio, generated test footage, the export-accuracy experiment.
-3. Tune against the owner's hand-marked tapes with the command-line tool
-   until the acceptance test passes.
-4. Build the app: drop queue, review, export, sandboxing.
-5. Date labeling in the app.
+1. Done: continuous build on a Mac, package compiling, tests green.
+2. Done: the reliability work (suggested cuts, blue screen, audio, ledger,
+   generated test footage, the export-accuracy measurement, saved edits).
+3. Open: tune against the owner's hand-marked tapes with the command-line tool
+   until `vhssplit eval` passes, and run `cut-probe` on a real capture.
+4. Open: build the app (a separate plan): drop queue, review, export,
+   sandboxing.
+5. Open: date labelling in the app.
 
 ## Interface
 
@@ -131,8 +140,8 @@ Native behaviour:
 
 Review: each tape is a list of proposed cuts, each showing the last frame
 before and the first frame after. Suggested (uncertain) cuts are visually
-distinct and off until accepted. Set-aside short stretches are listed so they
-can be rescued.
+distinct and off until accepted. Short recordings are kept and flagged, so
+they can be looked at and excluded if unwanted.
 
 Flourishes, kept few:
 - The filmstrip fills in left to right as a tape is analysed; it is the
@@ -163,6 +172,8 @@ celebration animations.
 
 ## Needed from the owner
 
-- A Mac with Xcode (until the continuous build exists).
-- True split points for two or three tapes, as timestamps.
+- True split points for two or three tapes, written as truth files (see
+  `docs/truth-file-format.md`).
 - A sample frame or two of a blue-screen gap, if the tapes have them.
+- One real capture to run `vhssplit cut-probe` on, on a Mac, and a look at the
+  kept files in QuickTime Player.

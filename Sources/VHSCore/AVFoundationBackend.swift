@@ -1,3 +1,4 @@
+import AudioToolbox
 import AVFoundation
 import CoreGraphics
 import Foundation
@@ -41,6 +42,13 @@ public struct AVFoundationBackend: MediaBackend {
         let audioTracks = try await asset.loadTracks(withMediaType: .audio)
 
         let codec = formats.first.map { fourCCString(CMFormatDescriptionGetMediaSubType($0)) } ?? "????"
+        var audioCodec: String?
+        if let audioTrack = audioTracks.first {
+            let audioFormats = try await audioTrack.load(.formatDescriptions)
+            if let first = audioFormats.first {
+                audioCodec = fourCCString(CMFormatDescriptionGetMediaSubType(first))
+            }
+        }
 
         return MediaInfo(
             duration: duration.seconds,
@@ -49,18 +57,29 @@ public struct AVFoundationBackend: MediaBackend {
             height: Int(abs(size.height)),
             nominalFrameRate: Double(frameRate),
             hasAudio: !audioTracks.isEmpty,
-            passthroughFileExtension: Self.passthroughExtension(for: codec),
-            creationDate: try? await Self.creationDate(of: asset, url: url)
+            passthroughFileExtension: Self.passthroughExtension(for: codec, audioCodec: audioCodec),
+            creationDate: try? await Self.creationDate(of: asset, url: url),
+            audioCodec: audioCodec
         )
     }
 
-    /// A container that can legally hold this codec without transcoding.
+    /// A container that can legally hold this video and this audio without
+    /// transcoding.
     ///
-    /// `.mp4` only accepts a short list; `.mov` accepts essentially anything
-    /// AVFoundation can read, so it is the fallback rather than a failure.
-    static func passthroughExtension(for codec: String) -> String {
+    /// `.mp4` only accepts short lists of each; `.mov` accepts essentially
+    /// anything AVFoundation can read, so it is the fallback rather than a
+    /// failure. A source with no audio is judged on its video alone.
+    static func passthroughExtension(for codec: String, audioCodec: String? = nil) -> String {
         switch codec.lowercased() {
         case "avc1", "h264", "hvc1", "hev1", "mp4v", "mp4a":
+            break
+        default:
+            return "mov"
+        }
+        guard let audioCodec else { return "mp4" }
+        let audio = audioCodec.trimmingCharacters(in: .whitespaces).lowercased()
+        switch audio {
+        case "aac", "mp4a", ".mp3", "ac-3", "ec-3", "alac":
             return "mp4"
         default:
             return "mov"
@@ -87,7 +106,12 @@ public struct AVFoundationBackend: MediaBackend {
         progress: @Sendable @escaping (Double) -> Void
     ) async throws -> [FrameSample] {
         let interval = 1.0 / max(0.1, settings.samplesPerSecond)
-        let totalSamples = max(1, Int(info.duration / interval))
+        // Samples sit at index * interval, from 0 up to the last one that is
+        // still a decodable frame: a time within one frame of the end may fall
+        // past the final frame, so none is requested there.
+        let frameLength = info.nominalFrameRate > 1 ? 1.0 / info.nominalFrameRate : 1.0 / 25.0
+        let lastRequestable = max(0, info.duration - frameLength)
+        let totalSamples = max(1, Int(lastRequestable / interval) + 1)
         let chunkCount = settings.resolvedChunkCount(duration: info.duration)
         let perChunk = max(1, Int((Double(totalSamples) / Double(chunkCount)).rounded(.up)))
 
@@ -100,6 +124,12 @@ public struct AVFoundationBackend: MediaBackend {
             chunks.append((start..<end, start > 0))
             start = end
         }
+
+        // The audio is a separate track and does not depend on the picture, so
+        // its pass runs beside the video chunks.
+        async let audioWindowLevels: [Double?] = info.hasAudio
+            ? Self.audioLevels(url: url, interval: interval, windowCount: totalSamples)
+            : []
 
         // Each chunk gets its own reader and runs independently. This is where
         // the wall-clock win lives — the rest of the pipeline is cheap by
@@ -132,7 +162,95 @@ public struct AVFoundationBackend: MediaBackend {
 
         var sorted = collected.sorted { $0.time < $1.time }
         Self.backfillFirstDelta(&sorted)
+
+        // Read on its own reader, beside the picture. Without a reading, a
+        // sample's level stays nil.
+        if info.hasAudio, !sorted.isEmpty {
+            let levels = await audioWindowLevels
+            for index in sorted.indices {
+                let window = Int((sorted[index].time / interval).rounded())
+                if window >= 0, window < levels.count {
+                    sorted[index].audioLevel = levels[window]
+                }
+            }
+        }
         return sorted
+    }
+
+    // MARK: - Audio
+
+    /// Sample rate the audio is decoded at. Speech and room noise are all
+    /// this needs, and a low rate keeps the pass cheap.
+    private static let audioAnalysisRate = 8000.0
+
+    /// The loudness of each sampling window: the root-mean-square of the
+    /// decoded audio, normalised 0...1. Window `i` is centred on the time of
+    /// sample `i`, `i * interval`. A window with no audio in it, or every
+    /// window if the audio cannot be read, is nil.
+    static func audioLevels(url: URL, interval: Double, windowCount: Int) async -> [Double?] {
+        let unknown = [Double?](repeating: nil, count: windowCount)
+        guard windowCount > 0, interval > 0 else { return unknown }
+
+        let asset = AVURLAsset(url: url)
+        let loaded = try? await asset.loadTracks(withMediaType: .audio)
+        guard let track = loaded?.first else { return unknown }
+
+        let outputSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: audioAnalysisRate,
+            AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false,
+        ]
+        guard let reader = try? AVAssetReader(asset: asset) else { return unknown }
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: outputSettings)
+        guard reader.canAdd(output) else { return unknown }
+        reader.add(output)
+        guard reader.startReading() else { return unknown }
+
+        var sums = [Double](repeating: 0, count: windowCount)
+        var counts = [Int](repeating: 0, count: windowCount)
+        let floatSize = MemoryLayout<Float>.size
+
+        while let buffer = output.copyNextSampleBuffer() {
+            guard let block = CMSampleBufferGetDataBuffer(buffer) else { continue }
+            let floatCount = CMBlockBufferGetDataLength(block) / floatSize
+            guard floatCount > 0 else { continue }
+
+            var values = [Float](repeating: 0, count: floatCount)
+            let status = values.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) -> OSStatus in
+                guard let address = raw.baseAddress else { return -1 }
+                return CMBlockBufferCopyDataBytes(
+                    block,
+                    atOffset: 0,
+                    dataLength: floatCount * floatSize,
+                    destination: address
+                )
+            }
+            guard status == kCMBlockBufferNoErr else { continue }
+
+            let start = CMSampleBufferGetPresentationTimeStamp(buffer).seconds
+            for index in 0..<floatCount {
+                let time = start + Double(index) / audioAnalysisRate
+                let window = Int((time / interval).rounded())
+                guard window >= 0, window < windowCount else { continue }
+                let value = Double(values[index])
+                sums[window] += value * value
+                counts[window] += 1
+            }
+        }
+
+        // A reader that failed part-way gives readings that stop short;
+        // silence must never be inferred from them.
+        guard reader.status != .failed else { return unknown }
+
+        var levels = [Double?](repeating: nil, count: windowCount)
+        for window in 0..<windowCount where counts[window] > 0 {
+            levels[window] = (sums[window] / Double(counts[window])).squareRoot()
+        }
+        return levels
     }
 
     /// The first frame has nothing before it to differ from, so its delta is
@@ -165,7 +283,7 @@ public struct AVFoundationBackend: MediaBackend {
             track: track,
             outputSettings: [
                 kCVPixelBufferPixelFormatTypeKey as String:
-                    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                    kCVPixelFormatType_32BGRA,
             ]
         )
         output.alwaysCopiesSampleData = false
@@ -181,27 +299,27 @@ public struct AVFoundationBackend: MediaBackend {
             throw VHSError.unreadableAsset(url, reader.error?.localizedDescription ?? "Reader failed to start.")
         }
 
-        var frames: [(time: Double, luma: [UInt8])] = []
+        // Each frame goes through the same reduction and statistics as the
+        // coarse pass, so a class means the same thing from either.
+        var frames: [(time: Double, statistics: FrameStatistics)] = []
         while let buffer = output.copyNextSampleBuffer() {
             guard let pixels = CMSampleBufferGetImageBuffer(buffer),
-                  let luma = lumaBytes(
+                  let reduced = reducedPixels(
                       from: pixels,
                       width: settings.analysisWidth,
                       height: settings.analysisHeight
                   )
             else { continue }
-            frames.append((CMSampleBufferGetPresentationTimeStamp(buffer).seconds, luma))
+            frames.append((CMSampleBufferGetPresentationTimeStamp(buffer).seconds, frameStatistics(of: reduced)))
         }
         frames.sort { $0.time < $1.time }
 
         var samples: [FrameSample] = []
         samples.reserveCapacity(frames.count)
-        for (index, frame) in frames.enumerated() {
-            let stats = lumaStatistics(frame.luma)
-            let delta = index > 0 ? meanAbsoluteDifference(frames[index - 1].luma, frame.luma) : 0
-            samples.append(
-                FrameSample(time: frame.time, meanLuma: stats.mean, stdDevLuma: stats.stdDev, temporalDelta: delta)
-            )
+        var previous: [UInt8]?
+        for frame in frames {
+            samples.append(makeSample(time: frame.time, statistics: frame.statistics, previousLuma: previous))
+            previous = frame.statistics.luma
         }
         Self.backfillFirstDelta(&samples)
         return samples
@@ -223,8 +341,8 @@ public struct AVFoundationBackend: MediaBackend {
         // Half a sample interval of slack lets the generator return the
         // nearest keyframe instead of decoding forward to an exact frame.
         // On typical VHS captures that keeps this pass close to I-frame-only,
-        // which is where the speed comes from — and since export snaps to
-        // keyframes anyway, nothing downstream can use finer precision.
+        // which is where the speed comes from. Gap edges found here are only
+        // approximate; the dense pass sharpens each one to the frame later.
         let tolerance = CMTime(seconds: 0.5 / max(0.1, settings.samplesPerSecond), preferredTimescale: 600)
         generator.requestedTimeToleranceBefore = tolerance
         generator.requestedTimeToleranceAfter = tolerance
@@ -241,7 +359,7 @@ public struct AVFoundationBackend: MediaBackend {
                 await onSample()
                 continue
             }
-            guard let luma = grayscaleBytes(
+            guard let reduced = reducedPixels(
                 from: generated.image,
                 width: settings.analysisWidth,
                 height: settings.analysisHeight
@@ -250,17 +368,9 @@ public struct AVFoundationBackend: MediaBackend {
                 continue
             }
 
-            let stats = lumaStatistics(luma)
-            let delta = previous.map { meanAbsoluteDifference($0, luma) } ?? 0
-            samples.append(
-                FrameSample(
-                    time: time,
-                    meanLuma: stats.mean,
-                    stdDevLuma: stats.stdDev,
-                    temporalDelta: delta
-                )
-            )
-            previous = luma
+            let statistics = frameStatistics(of: reduced)
+            samples.append(makeSample(time: time, statistics: statistics, previousLuma: previous))
+            previous = statistics.luma
             await onSample()
         }
 
@@ -314,12 +424,44 @@ public struct AVFoundationBackend: MediaBackend {
 
     // MARK: - Export
 
+    public func prepareExport(url: URL, info: MediaInfo, fileExtension: String) async throws {
+        let wanted = Self.fileType(forExtension: fileExtension)
+        var summary = info.videoCodec
+        if let audioCodec = info.audioCodec {
+            summary += " video with \(audioCodec) audio"
+        }
+
+        let asset = AVURLAsset(url: url)
+        guard let session = AVAssetExportSession(
+            asset: asset,
+            presetName: AVAssetExportPresetPassthrough
+        ) else {
+            throw VHSError.unsupportedForPassthrough(summary)
+        }
+        // An empty answer means the session could not say, not that nothing
+        // fits; only a list that leaves the container out is a refusal.
+        let supported = session.supportedFileTypes
+        if !supported.isEmpty && !supported.contains(wanted) {
+            throw VHSError.unsupportedForPassthrough(summary)
+        }
+    }
+
+    static func fileType(forExtension fileExtension: String) -> AVFileType {
+        return fileExtension.lowercased() == "mp4" ? .mp4 : .mov
+    }
+
+    public func keyframeTimes(url: URL) async throws -> [Double] {
+        return try await CutExperiment().keyframeTimes(of: url)
+    }
+
     public func exportSegment(
         url: URL,
         start: Double,
         end: Double,
         to output: URL
     ) async throws {
+        try Task.checkCancellation()
+
         let asset = AVURLAsset(url: url)
         guard let session = AVAssetExportSession(
             asset: asset,
@@ -328,8 +470,6 @@ public struct AVFoundationBackend: MediaBackend {
             throw VHSError.exportFailed("Could not create a passthrough export session.")
         }
 
-        let fileType: AVFileType = output.pathExtension.lowercased() == "mp4" ? .mp4 : .mov
-
         // Never overwrite. The caller picks a free name; if one is taken
         // anyway, failing is better than destroying someone's file.
         if FileManager.default.fileExists(atPath: output.path) {
@@ -337,92 +477,242 @@ public struct AVFoundationBackend: MediaBackend {
         }
 
         session.outputURL = output
-        session.outputFileType = fileType
-        // Passthrough snaps these to the nearest sync samples, which is the
-        // finest granularity available without re-encoding — and the reason
-        // the analysis pass does not bother sampling more finely than this.
+        session.outputFileType = Self.fileType(forExtension: output.pathExtension)
+        // The range is the cut as wanted. A start between keyframes makes the
+        // session store the footage from the keyframe before it and hide the
+        // lead-in with an edit list, so a player shows exactly the range and
+        // nothing is dropped (see docs/export-accuracy.md). The fine time
+        // scale matches what was measured there.
         session.timeRange = CMTimeRange(
-            start: CMTime(seconds: start, preferredTimescale: 600),
-            end: CMTime(seconds: end, preferredTimescale: 600)
+            start: CMTime(seconds: start, preferredTimescale: 6000),
+            end: CMTime(seconds: end, preferredTimescale: 6000)
         )
 
-        await withCheckedContinuation { continuation in
-            session.exportAsynchronously {
-                continuation.resume()
+        let box = ExportSessionBox(session)
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                box.session.exportAsynchronously {
+                    continuation.resume()
+                }
             }
+        } onCancel: {
+            box.session.cancelExport()
         }
 
-        switch session.status {
-        case .completed:
+        if session.status == .completed && !Task.isCancelled {
             return
-        case .cancelled:
-            throw VHSError.exportFailed("Export was cancelled.")
-        default:
-            throw VHSError.exportFailed(
-                session.error?.localizedDescription ?? "Unknown export failure."
+        }
+        try? FileManager.default.removeItem(at: output)
+        if Task.isCancelled || session.status == .cancelled {
+            throw CancellationError()
+        }
+        throw VHSError.exportFailed(
+            session.error?.localizedDescription ?? "Unknown export failure."
+        )
+    }
+
+    public func verifyExport(
+        of output: URL,
+        source: MediaInfo,
+        start: Double,
+        end: Double,
+        storedStart: Double
+    ) async -> ExportCheck {
+        let asset = AVURLAsset(url: output)
+        var hasVideo = false
+        var videoReadable = false
+        var hasAudio = false
+        var duration = 0.0
+        var videoStart = 0.0
+
+        do {
+            let videoTracks = try await asset.loadTracks(withMediaType: .video)
+            let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+            hasVideo = !videoTracks.isEmpty
+            hasAudio = !audioTracks.isEmpty
+            duration = try await asset.load(.duration).seconds
+            if let track = videoTracks.first {
+                videoReadable = Self.firstSampleIsReadable(asset: asset, track: track)
+                let edits = try await track.load(.segments)
+                if let first = edits.first {
+                    let mapping = first.timeMapping
+                    if first.isEmpty {
+                        videoStart = mapping.target.start.seconds + mapping.target.duration.seconds
+                    } else {
+                        videoStart = mapping.target.start.seconds
+                    }
+                }
+            }
+        } catch {
+            return ExportCheck(
+                passed: false,
+                detail: "the file could not be reopened: \(error.localizedDescription)"
             )
         }
+
+        var frameDuration = 1.0 / 25.0
+        if source.nominalFrameRate > 1 {
+            frameDuration = 1.0 / source.nominalFrameRate
+        }
+        return ExportCheck.evaluate(
+            hasVideo: hasVideo,
+            videoReadable: videoReadable,
+            hasAudio: hasAudio,
+            sourceHasAudio: source.hasAudio,
+            duration: duration,
+            videoStart: videoStart,
+            shownDuration: end - start,
+            storedDuration: end - storedStart,
+            frameDuration: frameDuration
+        )
+    }
+
+    // A blocking read, so it lives in a synchronous function.
+    private static func firstSampleIsReadable(asset: AVAsset, track: AVAssetTrack) -> Bool {
+        guard let reader = try? AVAssetReader(asset: asset) else { return false }
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
+        guard reader.canAdd(output) else { return false }
+        reader.add(output)
+        guard reader.startReading() else { return false }
+        let found = output.copyNextSampleBuffer() != nil
+        reader.cancelReading()
+        return found
+    }
+}
+
+/// Lets the cancellation handler, which may run on any thread, reach the
+/// session it must stop.
+private final class ExportSessionBox: @unchecked Sendable {
+    let session: AVAssetExportSession
+
+    init(_ session: AVAssetExportSession) {
+        self.session = session
     }
 }
 
 // MARK: - Pixel maths
 
-/// Redraws a frame as 8-bit grey at the analysis size. Scaling and colour
-/// conversion both happen inside Core Graphics, so this stays cheap.
-func grayscaleBytes(from image: CGImage, width: Int, height: Int) -> [UInt8]? {
-    let count = width * height
-    guard count > 0 else { return nil }
+/// What the detector knows about one frame, before it becomes a sample.
+struct FrameStatistics {
+    var meanLuma: Double
+    var stdDevLuma: Double
+    var blueChroma: Double
+    /// The reduced frame's luma, kept so the next frame can be compared to it.
+    var luma: [UInt8]
+}
 
-    let buffer = UnsafeMutableRawPointer.allocate(byteCount: count, alignment: 8)
-    defer { buffer.deallocate() }
-    _ = buffer.initializeMemory(as: UInt8.self, repeating: 0, count: count)
-
-    guard let context = CGContext(
-        data: buffer,
+private func makeRGBXContext(width: Int, height: Int) -> CGContext? {
+    guard width > 0, height > 0 else { return nil }
+    return CGContext(
+        data: nil,
         width: width,
         height: height,
         bitsPerComponent: 8,
-        bytesPerRow: width,
-        space: CGColorSpaceCreateDeviceGray(),
-        bitmapInfo: CGImageAlphaInfo.none.rawValue
-    ) else { return nil }
+        bytesPerRow: width * 4,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+    )
+}
 
-    context.interpolationQuality = .low
-    context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+/// Redraws a frame in colour at the analysis size, four bytes a pixel (red,
+/// green, blue, unused). Every frame the detector looks at, from either pass,
+/// is reduced here and nowhere else.
+///
+/// A frame much larger than the target is first brought to twice its size
+/// with smoothing, so reducing a full-size frame averages the picture the
+/// way the coarse pass's already-scaled frames do, instead of skipping pixels.
+func reducedPixels(from image: CGImage, width: Int, height: Int) -> [UInt8]? {
+    var source = image
+    let middleWidth = width * 2
+    let middleHeight = height * 2
+    if image.width > middleWidth || image.height > middleHeight,
+       let middle = makeRGBXContext(width: middleWidth, height: middleHeight) {
+        middle.interpolationQuality = .high
+        middle.draw(image, in: CGRect(x: 0, y: 0, width: middleWidth, height: middleHeight))
+        if let smaller = middle.makeImage() {
+            source = smaller
+        }
+    }
 
-    let typed = buffer.bindMemory(to: UInt8.self, capacity: count)
+    guard let context = makeRGBXContext(width: width, height: height) else { return nil }
+    context.interpolationQuality = .high
+    context.draw(source, in: CGRect(x: 0, y: 0, width: width, height: height))
+    guard let data = context.data else { return nil }
+
+    let count = width * height * 4
+    let typed = data.bindMemory(to: UInt8.self, capacity: count)
     return Array(UnsafeBufferPointer(start: typed, count: count))
 }
 
-/// Reduces a decoded frame's luma plane to the analysis size, averaging a
-/// 3x3 grid of points per cell so the result behaves like the scaled-down
-/// frames the coarse pass works from.
-func lumaBytes(from pixelBuffer: CVPixelBuffer, width: Int, height: Int) -> [UInt8]? {
+/// The same reduction for a decoded frame in 32-bit BGRA.
+func reducedPixels(from pixelBuffer: CVPixelBuffer, width: Int, height: Int) -> [UInt8]? {
     CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
     defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 
-    guard let base = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) else { return nil }
-    let sourceWidth = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
-    let sourceHeight = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
-    let rowBytes = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
-    guard sourceWidth > 0, sourceHeight > 0, width > 0, height > 0 else { return nil }
+    guard CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA,
+          let base = CVPixelBufferGetBaseAddress(pixelBuffer)
+    else { return nil }
+    let sourceWidth = CVPixelBufferGetWidth(pixelBuffer)
+    let sourceHeight = CVPixelBufferGetHeight(pixelBuffer)
+    guard sourceWidth > 0, sourceHeight > 0 else { return nil }
 
-    let pixels = base.assumingMemoryBound(to: UInt8.self)
-    var result = [UInt8](repeating: 0, count: width * height)
-    for y in 0..<height {
-        for x in 0..<width {
-            var total = 0
-            for subY in 0..<3 {
-                let sourceY = min(sourceHeight - 1, ((y * 3 + subY) * sourceHeight) / (height * 3))
-                for subX in 0..<3 {
-                    let sourceX = min(sourceWidth - 1, ((x * 3 + subX) * sourceWidth) / (width * 3))
-                    total += Int(pixels[sourceY * rowBytes + sourceX])
-                }
-            }
-            result[y * width + x] = UInt8(total / 9)
-        }
+    // Made and used while the buffer is locked: the image may share its memory.
+    let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+    guard let context = CGContext(
+        data: base,
+        width: sourceWidth,
+        height: sourceHeight,
+        bitsPerComponent: 8,
+        bytesPerRow: CVPixelBufferGetBytesPerRow(pixelBuffer),
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: bitmapInfo
+    ), let image = context.makeImage() else { return nil }
+    return reducedPixels(from: image, width: width, height: height)
+}
+
+/// Brightness, texture and blueness of a reduced frame, from the colour
+/// picture, plus its grey version for comparing against the next frame.
+func frameStatistics(of pixels: [UInt8]) -> FrameStatistics {
+    let count = pixels.count / 4
+    guard count > 0 else {
+        return FrameStatistics(meanLuma: 0, stdDevLuma: 0, blueChroma: 0, luma: [])
     }
-    return result
+
+    var luma = [UInt8](repeating: 0, count: count)
+    var blueMinusLuma = 0.0
+    for index in 0..<count {
+        let red = Double(pixels[index * 4])
+        let green = Double(pixels[index * 4 + 1])
+        let blue = Double(pixels[index * 4 + 2])
+        let grey = 0.299 * red + 0.587 * green + 0.114 * blue
+        luma[index] = UInt8(min(255.0, max(0.0, grey.rounded())))
+        blueMinusLuma += blue - grey
+    }
+
+    let spread = lumaStatistics(luma)
+    return FrameStatistics(
+        meanLuma: spread.mean,
+        stdDevLuma: spread.stdDev,
+        blueChroma: blueMinusLuma / (Double(count) * 255.0),
+        luma: luma
+    )
+}
+
+/// The one definition of a sample's numbers, shared by both passes. The
+/// change from the previous frame is the mean absolute luma difference; the
+/// first frame of a window has nothing before it and reads zero.
+func makeSample(time: Double, statistics: FrameStatistics, previousLuma: [UInt8]?) -> FrameSample {
+    var delta = 0.0
+    if let previousLuma {
+        delta = meanAbsoluteDifference(previousLuma, statistics.luma)
+    }
+    return FrameSample(
+        time: time,
+        meanLuma: statistics.meanLuma,
+        stdDevLuma: statistics.stdDevLuma,
+        temporalDelta: delta,
+        blueChroma: statistics.blueChroma
+    )
 }
 
 func lumaStatistics(_ bytes: [UInt8]) -> (mean: Double, stdDev: Double) {
@@ -473,5 +763,16 @@ actor ProgressCounter {
     func increment() {
         done += 1
         report(min(1.0, Double(done) / Double(total)))
+    }
+}
+
+// MARK: - Keyframes
+
+extension AVFoundationBackend {
+    /// Presentation times, in seconds and ascending, of the video track's
+    /// sync samples (keyframes), read from the compressed stream without
+    /// decoding.
+    public func keyframeTimes(_ url: URL) async throws -> [Double] {
+        return try await keyframeTimes(url: url)
     }
 }
